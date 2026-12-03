@@ -13,15 +13,18 @@ void main() {
     entitlements: const {},
     exp: exp,
   );
-  String select(String tokens, {String userId = 'first'}) =>
-      selectDemoUserToken(
-        userId: userId,
-        entitlements: const {'premium'},
-        preSignedTokens: tokens,
-        localSecret: 'synthetic-local-secret',
-        fallbackToken: 'synthetic-fallback',
-        now: now,
-      );
+  String select(
+    String tokens, {
+    String userId = 'first',
+    Set<String> entitlements = const {},
+  }) => selectDemoUserToken(
+    userId: userId,
+    entitlements: entitlements,
+    preSignedTokens: tokens,
+    localSecret: 'synthetic-local-secret',
+    fallbackToken: 'synthetic-fallback',
+    now: now,
+  );
   Matcher failure(String text) => throwsA(
     isA<DemoUserTokenException>().having(
       (e) => e.message,
@@ -36,6 +39,27 @@ void main() {
     final tokens = jsonEncode({'first': first, 'second': second});
     expect(select(tokens), first);
     expect(select(tokens, userId: 'second'), second);
+  });
+
+  test(
+    'pre-signed tokens refuse entitlement presets before local fallback',
+    () {
+      final tokens = jsonEncode({'first': tokenFor('first', seconds + 100)});
+      for (final requested in [
+        {'customer:premium'},
+        {'customer:moderator'},
+        {'customer:moderator', 'customer:premium'},
+      ]) {
+        expect(
+          () => select(tokens, entitlements: requested),
+          failure('locally signed build'),
+        );
+      }
+    },
+  );
+
+  test('empty token map reports the build has no demo tokens', () {
+    expect(() => select('{}'), failure('This build has no demo SSO tokens.'));
   });
 
   test('expired tokens never fall back to signing or the legacy token', () {

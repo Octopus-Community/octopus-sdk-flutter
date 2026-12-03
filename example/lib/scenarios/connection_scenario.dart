@@ -34,16 +34,11 @@ class ConnectionScenario extends StatelessWidget {
       api: 'connectUser / disconnectUser',
       verifyInCommunity: true,
       description:
-          'Connect the bundled demo SSO user with a persistent token '
-          'provider (so refreshEntitlements works) and pick which '
-          'entitlements the host signs into the user JWT. Presets 1–4 each '
-          'connect with a different requested entitlement set; the BE '
-          'validates them, and the SDK\'s OctopusProfile.entitlements '
-          'stream reflects the resolved set in the Live state below. '
-          'Requires --dart-define=OCTOPUS_SSO_CLIENT_USER_TOKEN_SECRET '
-          '(--dart-define injects it). Without it, the sample '
-          'falls back to the pre-baked OCTOPUS_USER_TOKEN — connect still '
-          'works but refreshEntitlements returns NoClientTokenProvider.\n\n'
+          'Connect the demo SSO user and see the resolved entitlements in '
+          'Live state. Store builds reuse the bundled user’s pre-signed token '
+          'for connection and refresh. Choose preset 1 for those builds. '
+          'Presets 2–4 change the requested entitlements and require local '
+          'signing with OCTOPUS_SSO_CLIENT_USER_TOKEN_SECRET.\n\n'
           'After Disconnect, a forced-login community re-establishes a '
           'guest session — shown as "Connected (guest)" on both platforms '
           '(iOS reports the guest flag since native SDK 1.12.6).',
@@ -57,11 +52,7 @@ class ConnectionScenario extends StatelessWidget {
           ('connectionState', _connectionLabel(app.connectionState)),
           ('isUserConnected', app.userConnected.toString()),
           ('User id', app.effectiveUserId),
-          ('User token', hasInjectedUserToken ? 'injected' : 'not injected'),
-          (
-            'SSO secret (for refresh)',
-            hasInjectedSsoSecret ? 'injected' : 'not injected',
-          ),
+          ('SSO token source', demoUserTokenSource),
           (
             'Requested entitlements',
             app.currentEntitlements.isEmpty

@@ -3,6 +3,8 @@ package com.octopuscommunity.octopus_sdk_flutter
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
+import com.octopuscommunity.sdk.InternalOctopusApi
+import com.octopuscommunity.sdk.OctopusLifecycle
 import com.octopuscommunity.sdk.OctopusSDK
 import com.octopuscommunity.sdk.domain.model.ClientUser
 import com.octopuscommunity.sdk.domain.model.Resource
@@ -17,14 +19,19 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -45,7 +52,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
 
 /** Exercises the real channel handlers against fake native collaborators; never connects. */
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, InternalOctopusApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
 class ModernizationRegressionTest {
@@ -54,6 +61,13 @@ class ModernizationRegressionTest {
     private lateinit var pluginJob: Job
     private lateinit var context: Context
     private var wasInitialised = false
+    private var previousContainer: OctopusLifecycle.Container? = null
+    private val nativeContainer: MutableStateFlow<OctopusLifecycle.Container?> by lazy {
+        val field = OctopusLifecycle::class.java.getDeclaredField("mutableContainer")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        field.get(OctopusLifecycle) as MutableStateFlow<OctopusLifecycle.Container?>
+    }
     private val connect = Mockito.mock(ConnectUseCase::class.java)
     private val disconnect = Mockito.mock(DisconnectUseCase::class.java)
     private val groups = Mockito.mock(GroupRepository::class.java)
@@ -69,6 +83,7 @@ class ModernizationRegressionTest {
         context = RuntimeEnvironment.getApplication()
         context.cacheDir.listFiles()?.filter { it.name.startsWith("octopus_image") }?.forEach { it.delete() }
         plugin = OctopusSDKFlutterPlugin()
+        plugin.onListen(null, Mockito.mock(EventChannel.EventSink::class.java))
         pluginJob = (OctopusSDKFlutterPlugin::class.java.getDeclaredField("scope").apply {
             isAccessible = true
         }.get(plugin) as CoroutineScope).coroutineContext[Job]!!
@@ -78,6 +93,7 @@ class ModernizationRegressionTest {
             set(plugin, context)
         }
         wasInitialised = OctopusSDK.isInitialised
+        previousContainer = nativeContainer.value
         OctopusSDK.koin.loadModules(listOf(testModule))
         OctopusSDK.isInitialisedFlow.value = true
         ShadowLog.clear()
@@ -87,11 +103,127 @@ class ModernizationRegressionTest {
     fun tearDown() {
         pluginJob.cancel()
         OctopusEventEmitter.setEventSink(null)
-        OctopusSDKFlutterPlugin.bridgeTokenDeferreds.values.forEach { it.cancel() }
-        OctopusSDKFlutterPlugin.bridgeTokenDeferreds.clear()
+        plugin.bridgeTokenDeferreds.values.forEach { it.cancel() }
+        plugin.bridgeTokenDeferreds.clear()
+        nativeContainer.value = previousContainer
         OctopusSDK.isInitialisedFlow.value = wasInitialised
         OctopusSDK.koin.unloadModules(listOf(testModule))
         Dispatchers.resetMain()
+    }
+
+    // The native SDK logs graph-construction failures and returns normally. Force
+    // one without creating a real graph, contacting a server or reading credentials.
+    private fun refuseNativeStartup() {
+        OctopusSDK.isInitialisedFlow.value = false
+        val brokenContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(brokenContext.applicationContext).thenThrow(IllegalStateException("unavailable context"))
+        OctopusSDKFlutterPlugin::class.java.getDeclaredField("context").apply {
+            isAccessible = true
+            set(plugin, brokenContext)
+        }
+    }
+
+    private fun requestLifecycle(method: String): MethodChannel.Result {
+        val result = result()
+        plugin.onMethodCall(MethodCall(method, mapOf("apiKey" to "test-key", "wrapperVersion" to "test")), result)
+        return result
+    }
+
+    private fun publishNativeContainer() {
+        nativeContainer.value = Mockito.mock(OctopusLifecycle.Container::class.java)
+    }
+
+    @Test
+    fun initializationDoesNotReportSuccessAfterNativeRefusal() = runTest(dispatcher) {
+        refuseNativeStartup()
+        val result = requestLifecycle("initialize")
+        advanceUntilIdle()
+        Mockito.verify(result).error(Mockito.eq("INITIALIZATION_ERROR"), Mockito.anyString(), Mockito.isNull())
+        Mockito.verifyNoMoreInteractions(result)
+    }
+
+    @Test
+    fun initializationWaitsForDeferredNativeReadiness() = runTest(dispatcher) {
+        refuseNativeStartup()
+        val result = requestLifecycle("initialize")
+        runCurrent()
+        Mockito.verifyNoInteractions(result)
+        OctopusSDK.isInitialisedFlow.value = true
+        runCurrent()
+        Mockito.verifyNoInteractions(result)
+        // Model a graph published asynchronously after the previous one retires.
+        publishNativeContainer()
+        runCurrent()
+        Mockito.verify(result).success(null)
+        Mockito.verifyNoMoreInteractions(result)
+    }
+
+    @Test
+    fun switchDoesNotReportSuccessAfterNativeRefusal() = runTest(dispatcher) {
+        refuseNativeStartup()
+        val result = requestLifecycle("switchCommunity")
+        advanceUntilIdle()
+        Mockito.verify(result).error(Mockito.eq("SWITCH_COMMUNITY_ERROR"), Mockito.anyString(), Mockito.isNull())
+        Mockito.verifyNoMoreInteractions(result)
+    }
+
+    @Test
+    fun nativeRestartPublishesReadinessToBothEngines() = runTest(dispatcher) {
+        val other = OctopusSDKFlutterPlugin()
+        val sinks = listOf(plugin, other).map { engine ->
+            val sink = Mockito.mock(EventChannel.EventSink::class.java)
+            engine.onListen(null, sink)
+            val observe = engine.javaClass.getDeclaredMethod("startIsInitialisedCollection")
+            observe.isAccessible = true
+            observe.invoke(engine)
+            sink
+        }
+        runCurrent()
+        plugin.onMethodCall(MethodCall("stop", null), result())
+        runCurrent()
+        sinks.forEach { Mockito.clearInvocations(it) }
+        publishNativeContainer()
+        OctopusSDK.isInitialisedFlow.value = true
+        runCurrent()
+        sinks.forEach {
+            Mockito.verify(it).success(mapOf("event" to "isInitialisedChanged", "isInitialised" to true))
+        }
+        val otherScope = other.javaClass.getDeclaredField("scope").apply { isAccessible = true }
+        (otherScope.get(other) as CoroutineScope).coroutineContext[Job]?.cancel()
+    }
+
+    @Test
+    fun initializationAcceptsAGraphInitializedByTheNativeHost() = runTest(dispatcher) {
+        refuseNativeStartup()
+        publishNativeContainer()
+        OctopusSDK.isInitialisedFlow.value = true
+        val sink = Mockito.mock(EventChannel.EventSink::class.java)
+        plugin.onListen(null, sink)
+        Mockito.clearInvocations(sink)
+        val signer = OctopusSDKFlutterPlugin.bridgeTokenSessionId
+        val result = requestLifecycle("initialize")
+        runCurrent()
+
+        Mockito.verify(result).success(null)
+        Mockito.verifyNoMoreInteractions(result)
+        Mockito.verify(sink).success(mapOf("event" to "isInitialisedChanged", "isInitialised" to true))
+        assertEquals(signer, OctopusSDKFlutterPlugin.bridgeTokenSessionId)
+        publishNativeContainer()
+        assertFalse(signer == OctopusSDKFlutterPlugin.bridgeTokenSessionId)
+    }
+
+    @Test
+    fun stopCancelsPendingInitializationWithOneErrorReply() = runTest(dispatcher) {
+        refuseNativeStartup()
+        val starting = requestLifecycle("initialize")
+        runCurrent()
+        Mockito.verifyNoInteractions(starting)
+        val stopped = requestLifecycle("stop")
+        advanceUntilIdle()
+
+        Mockito.verify(stopped).success(null)
+        Mockito.verify(starting).error(Mockito.eq("INITIALIZATION_ERROR"), Mockito.anyString(), Mockito.isNull())
+        Mockito.verifyNoMoreInteractions(starting, stopped)
     }
 
     @Test
@@ -205,38 +337,73 @@ class ModernizationRegressionTest {
     }
 
     @Test
-    fun bridgeTokenTimesOutWithNoTokenAndRemovesPendingRequest() = runTest(dispatcher) {
-        val pending = async { OctopusSDKFlutterPlugin.requestBridgeToken("timeout", "fingerprint") }
+    fun logoutCancelsParkedAndFutureCallsFromTheSameSigner() = runTest(dispatcher) {
+        val sessionId = OctopusSDKFlutterPlugin.bridgeTokenSessionId
+        val pending = async { runCatching { plugin.requestBridgeToken("editor", "first", sessionId) } }
         runCurrent()
+        assertEquals(1, plugin.bridgeTokenDeferreds.size)
+        plugin.onMethodCall(MethodCall("disconnectUser", null), result())
+        runCurrent()
+        assertTrue(pending.isCompleted)
+        assertTrue(pending.await().exceptionOrNull() is IllegalStateException)
+        assertFalse(pending.await().exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        assertTrue(plugin.bridgeTokenDeferreds.isEmpty())
+        val stale = async { runCatching { plugin.requestBridgeToken("editor", "later", sessionId) } }
+        runCurrent()
+        assertTrue(stale.isCompleted)
+        assertEquals(pending.await().exceptionOrNull()?.javaClass, stale.await().exceptionOrNull()?.javaClass)
+        assertTrue(plugin.bridgeTokenDeferreds.isEmpty())
+    }
+
+    @Test
+    fun bridgeTokenTimesOutWithNoTokenAndRemovesPendingRequest() = runTest(dispatcher) {
+        val sink = Mockito.mock(EventChannel.EventSink::class.java)
+        plugin.onListen(null, sink)
+        val pending = async { plugin.requestBridgeToken("editor", "first", OctopusSDKFlutterPlugin.bridgeTokenSessionId) }
+        runCurrent()
+        val expiredId = plugin.bridgeTokenDeferreds.keys.single()
         advanceTimeBy(59_999)
         assertFalse(pending.isCompleted)
         advanceTimeBy(1)
         runCurrent()
         assertTrue(pending.isCompleted, "Bridge token request remains parked after 60 seconds")
         assertEquals(null, pending.await())
-        assertFalse(OctopusSDKFlutterPlugin.bridgeTokenDeferreds.containsKey("timeout"))
-        // A late Dart reply must be acknowledged without reviving the request.
-        val result = result()
-        plugin.onMethodCall(MethodCall("provideBridgeToken", mapOf("requestId" to "timeout", "token" to "late")), result)
-        Mockito.verify(result).success(null)
-        assertTrue(OctopusSDKFlutterPlugin.bridgeTokenDeferreds.isEmpty())
+        assertTrue(plugin.bridgeTokenDeferreds.isEmpty())
+
+        val next = async { plugin.requestBridgeToken("editor", "next", OctopusSDKFlutterPlugin.bridgeTokenSessionId) }
+        runCurrent()
+        val currentId = plugin.bridgeTokenDeferreds.keys.single()
+        plugin.onMethodCall(MethodCall("provideBridgeToken", mapOf("requestId" to expiredId, "token" to "late")), result())
+        runCurrent()
+        assertFalse(next.isCompleted, "A late signature completed the next request")
+        Mockito.verify(sink).success(mapOf("event" to "bridgeTokenRequest", "requestId" to "editor",
+            "replyId" to currentId, "fingerprint" to "next"))
+        val other = OctopusSDKFlutterPlugin()
+        other.onListen(null, Mockito.mock(EventChannel.EventSink::class.java))
+        other.onMethodCall(MethodCall("provideBridgeToken", mapOf("requestId" to currentId, "token" to "foreign")), result())
+        runCurrent()
+        assertFalse(next.isCompleted)
+        plugin.onMethodCall(MethodCall("provideBridgeToken", mapOf("requestId" to currentId, "token" to "current")), result())
+        runCurrent()
+        assertEquals("current", next.await())
     }
 
     @Test
     fun bridgeTokenPreservesExplicitNullAndSuccessfulReplies() = runTest(dispatcher) {
         for (token in listOf(null, "signed-reply")) {
-            val pending = async { OctopusSDKFlutterPlugin.requestBridgeToken("reply", "fingerprint") }
+            val pending = async { plugin.requestBridgeToken("reply", "fingerprint", OctopusSDKFlutterPlugin.bridgeTokenSessionId) }
             runCurrent()
-            plugin.onMethodCall(MethodCall("provideBridgeToken", mapOf("requestId" to "reply", "token" to token)), result())
+            val id = plugin.bridgeTokenDeferreds.keys.single()
+            plugin.onMethodCall(MethodCall("provideBridgeToken", mapOf("requestId" to id, "token" to token)), result())
             runCurrent()
             assertEquals(token, pending.await())
-            assertTrue(OctopusSDKFlutterPlugin.bridgeTokenDeferreds.isEmpty())
+            assertTrue(plugin.bridgeTokenDeferreds.isEmpty())
         }
-        val pending = async { OctopusSDKFlutterPlugin.requestBridgeToken("cancel", "fingerprint") }
+        val pending = async { plugin.requestBridgeToken("cancel", "fingerprint", OctopusSDKFlutterPlugin.bridgeTokenSessionId) }
         runCurrent()
         pending.cancel()
         runCurrent()
-        assertTrue(OctopusSDKFlutterPlugin.bridgeTokenDeferreds.isEmpty())
+        assertTrue(plugin.bridgeTokenDeferreds.isEmpty())
     }
 
     @Test
@@ -263,6 +430,80 @@ class ModernizationRegressionTest {
         awaitPluginCalls()
         Mockito.verify(result).error("CONNECT_ERROR", "fake refusal", null)
         assertTrue(context.cacheDir.listFiles()!!.none { it.name.startsWith("octopus_image") })
+    }
+
+    @Test
+    fun logoutReleasesParkedTokenRequestsAndRetiresTheProvider() = runTest(dispatcher) {
+        lateinit var provider: suspend () -> String
+        Mockito.`when`(connect.invoke(anyUser(), anyTokenProvider())).thenAnswer { call ->
+            provider = call.getArgument(1)
+            OctopusResult.Success(ConnectUseCase.Result(ConnectionState.NotConnected, null, null))
+        }
+        plugin.onMethodCall(connectCall(), result())
+        awaitPluginCalls()
+        val ownerSink = Mockito.mock(EventChannel.EventSink::class.java)
+        var requestId: String? = null
+        Mockito.doAnswer { call ->
+            val event = call.getArgument<Map<String, Any?>>(0)
+            if (event["event"] == "clientUserTokenRequest") requestId = event["requestId"] as String
+            null
+        }.`when`(ownerSink).success(Mockito.any())
+        plugin.onListen(null, ownerSink)
+        val other = OctopusSDKFlutterPlugin()
+        val otherSink = Mockito.mock(EventChannel.EventSink::class.java)
+        other.onListen(null, otherSink)
+        val signed = async { provider() }
+        runCurrent()
+        val reply = MethodCall("provideClientUserToken", mapOf("requestId" to requireNotNull(requestId), "token" to "signed"))
+        Mockito.verify(otherSink, Mockito.times(1)).success(Mockito.any()) // initial readiness only
+        other.onMethodCall(reply, result())
+        runCurrent()
+        assertFalse(signed.isCompleted)
+        plugin.onMethodCall(reply, result())
+        assertEquals("signed", signed.await())
+
+        val parked = async { provider() }
+        runCurrent()
+        assertFalse(parked.isCompleted)
+
+        plugin.onMethodCall(MethodCall("disconnectUser", null), result())
+        runCurrent()
+        assertTrue(parked.isCompleted, "Logout should release the signer before its timeout")
+        assertEquals("", parked.await())
+        val retired = async { provider() }
+        runCurrent()
+        assertTrue(retired.isCompleted)
+        assertEquals("", retired.await())
+    }
+
+    @Test
+    fun logoutWaitsForAnExchangeAlreadyInsideTheSdk() = runTest(dispatcher) {
+        val enteredExchange = CompletableDeferred<Unit>()
+        lateinit var finishExchange: () -> Unit
+        Mockito.`when`(connect.invoke(anyUser(), anyTokenProvider())).thenAnswer { call ->
+            @Suppress("UNCHECKED_CAST")
+            val continuation = call.rawArguments.last() as Continuation<OctopusResult.Success<ConnectUseCase.Result>>
+            finishExchange = {
+                continuation.resume(OctopusResult.Success(ConnectUseCase.Result(ConnectionState.NotConnected, null, null)))
+            }
+            enteredExchange.complete(Unit)
+            COROUTINE_SUSPENDED
+        }
+        val login = result()
+        plugin.onMethodCall(connectCall(), login)
+        enteredExchange.await()
+
+        val logout = result()
+        plugin.onMethodCall(MethodCall("disconnectUser", null), logout)
+        runCurrent()
+        try {
+            Mockito.verifyNoInteractions(disconnect, logout)
+        } finally {
+            finishExchange()
+            awaitPluginCalls()
+        }
+        Mockito.verify(login).success(mapOf("type" to "success"))
+        Mockito.verify(logout).success(null)
     }
 
     @Test

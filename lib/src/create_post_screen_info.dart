@@ -33,8 +33,8 @@ class CreatePostScreenInfo {
   /// images; one that forbids them refuses it and the editor shows an error. A
   /// provider that throws is treated as a `null` reply.
   ///
-  /// The provider must **complete** — return a token or `null`. A provider that
-  /// never completes parks the publish until the editor is dismissed.
+  /// Both bridges wait up to 60 seconds for the provider, then continue with
+  /// no signature.
   ///
   /// It is scoped to **one** editor session: opening another editor (another
   /// [OctopusSDK.showOctopusCreatePostScreen]) supersedes it. Don't keep two

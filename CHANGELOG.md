@@ -1,3 +1,47 @@
+## 1.16.1
+
+### Dependencies
+- Android Octopus SDK: 1.16.0 → 1.16.1. iOS stays on 1.16.0: there is no iOS
+  1.16.1 release.
+
+### Documentation
+- The README says where an AI coding assistant finds the public SDK sources: the per-platform
+  source index on doc.octopuscommunity.com, the doc `llms.txt`, and the package in the pub cache.
+
+### Fixed
+- Android: with `overrideDefaultLocale` set, opening the community no longer
+  splits the visit into two sessions (`SessionStoppedEvent` followed by a second
+  `SessionStartedEvent` with no user action) nor resets the screen's state. Applying
+  or changing the locale now only redraws the screen (native SDK 1.16.1).
+- Android removes abandoned prefilled editor images on the next startup and keeps images for editors that Android can restore.
+- On Android and iOS, `disconnectUser` waits for a native SSO exchange started by Flutter's `connectUser` before completing logout.
+- Closing an embedded iOS view releases its child controller. Its light or dark
+  theme stays within the community, and Back reaches only the originating view.
+- Returning `UrlOpeningStrategy.handledByOctopus` from an embedded view's URL
+  callback now opens the link using the native browser flow. When multiple
+  iOS community views are attached to a window, links open in the native browser
+  because the iOS SDK reports the URL without its source view.
+- Bridge signing on iOS now times out after 60 seconds and cancels when the session ends.
+  Server failures when creating a Bridge post surface as `OctopusStatusError`.
+- Closing the post editor or ending the session releases its signing callback.
+  The SDK omits provider exception details from signing logs.
+- Stopping or switching communities clears retired profile, connection, access,
+  groups and badge values for existing and late subscribers.
+- Android initialization waits for native readiness, and a community switch
+  confirms that the replacement native session is ready.
+- Android now hides "Edit my profile" in Unified Profile when the embedded
+  view has no `onModifyUser` handler and SSO has no app-managed profile fields.
+  SSO integrations with app-managed fields keep their existing edit callback.
+
+### Example App
+- The app version in Settings → About now matches the SDK release and keeps the sample's build number.
+- The Connection scenario and Debug info identify the demo SSO token source.
+  Store builds report when entitlement presets require local signing or the
+  build contains no demo tokens. Account keeps bundled entitlements read-only
+  so the connected user can refresh them.
+- Changing the app's locale while the community is open no longer remounts the Community
+  view (the example no longer keys the view on the locale).
+
 ## 1.16.0
 
 ### Breaking

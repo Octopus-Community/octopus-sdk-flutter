@@ -295,9 +295,13 @@ void main() {
   testWidgets('stopped live config points to Restart and hides its old key', (
     tester,
   ) async {
-    final app = _App();
+    // Keep the SDK channel subscription and its cancellation on the real clock.
+    final app = (await tester.runAsync(() async {
+      final app = _App();
+      await app.start(_configured);
+      return app;
+    }))!;
     addTearDown(app.dispose);
-    await app.start(_configured);
     await tester.pumpWidget(
       AppScope(
         state: app,
@@ -308,7 +312,7 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 1));
     expect(find.text('••••'), findsOneWidget);
-    await app.stopForScenario();
+    await tester.runAsync(app.stopForScenario);
     await tester.pump();
     expect(find.text('SDK stopped — use Restart the SDK'), findsOneWidget);
     expect(find.text('••••'), findsNothing);

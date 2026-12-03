@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:octopus_sdk_flutter/octopus_sdk_flutter.dart';
 import 'package:octopus_sdk_flutter_example/app_state.dart';
 import 'package:octopus_sdk_flutter_example/scenarios/content_options_scenario.dart';
 import 'package:octopus_sdk_flutter_example/scenarios/force_nickname_choice_scenario.dart';
@@ -14,6 +16,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('octopus_sdk_flutter');
+  const events = MethodChannel('octopus_sdk_flutter/events');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final calls = <MethodCall>[];
@@ -21,6 +24,10 @@ void main() {
   Completer<void>? pendingApply;
   String? failure;
   setUp(() {
+    messenger.setMockMethodCallHandler(
+      events,
+      (call) => SynchronousFuture<Object?>(null),
+    );
     SharedPreferences.setMockInitialValues({});
     calls.clear();
     nativeOverrides.clear();
@@ -38,7 +45,12 @@ void main() {
       return null;
     });
   });
-  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  tearDown(() async {
+    // Each widget test owns its native event subscription and fake clock.
+    await OctopusSDK().stop();
+    messenger.setMockMethodCallHandler(events, null);
+    messenger.setMockMethodCallHandler(channel, null);
+  });
 
   const cases =
       <

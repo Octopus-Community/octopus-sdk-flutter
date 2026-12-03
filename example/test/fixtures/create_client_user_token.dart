@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:octopus_sdk_flutter/octopus_sdk_flutter.dart';
@@ -9,12 +10,44 @@ import 'package:octopus_sdk_flutter_example/app_state.dart';
 import 'package:octopus_sdk_flutter_example/app_log.dart';
 import 'package:octopus_sdk_flutter_example/debug/debug_log.dart';
 import 'package:octopus_sdk_flutter_example/octopus_demo_config.dart';
+import 'package:octopus_sdk_flutter_example/settings/account_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // Invoked explicitly by create_client_user_token_test.dart with generated
 // dart-defines. This filename avoids discovery by the ordinary test suite.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('Account entitlement controls reflect the token source', (
+    tester,
+  ) async {
+    const mode = String.fromEnvironment('EXPECT_DEMO_TOKEN_MODE');
+    final readOnly = mode == 'presigned' || mode == 'expired';
+    tester.view.physicalSize = const Size(800, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final app = AppState();
+    addTearDown(app.dispose);
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: const MaterialApp(home: AccountScreen()),
+      ),
+    );
+    final premium = find.widgetWithText(SwitchListTile, 'Premium');
+    expect(tester.widget<SwitchListTile>(premium).onChanged != null, !readOnly);
+    await tester.tap(premium);
+    await tester.pump();
+    expect(app.currentEntitlements.contains('customer:premium'), !readOnly);
+    final custom = tester.widget<TextField>(
+      find.widgetWithText(TextField, 'Custom entitlement'),
+    );
+    expect(custom.enabled ?? true, !readOnly);
+    final add = tester.widget<IconButton>(
+      find.widgetWithIcon(IconButton, Icons.add),
+    );
+    expect(add.onPressed != null, !readOnly);
+  });
 
   test(
     'real AppState token provider uses the compiled token configuration',
@@ -71,8 +104,15 @@ void main() {
         );
       });
 
-      final result = await app.connectDemoUser(entitlements: {'premium'});
       const mode = String.fromEnvironment('EXPECT_DEMO_TOKEN_MODE');
+      expect(demoUserTokenSource, switch (mode) {
+        'signed' => 'Local signing',
+        'fallback' => 'Injected user token',
+        _ => 'Pre-signed build',
+      });
+      final result = await app.connectDemoUser(
+        entitlements: mode == 'presigned' ? {} : {'premium'},
+      );
       if (mode == 'expired') {
         expect(result, isA<OctopusInvalidArguments<ClientUserError>>());
         expect(nativeConnectCalled, isFalse);
@@ -139,6 +179,18 @@ void main() {
         );
       }
 
+      if (mode == 'presigned') {
+        await expectToken('initial-connect', []);
+        nativeConnectCalled = false;
+        final rejected = await app.connectDemoUser(entitlements: {'premium'});
+        expect(rejected, isA<OctopusInvalidArguments<ClientUserError>>());
+        expect(app.lastConnectError, contains('locally signed build'));
+        expect(nativeConnectCalled, isFalse);
+        app.setCurrentEntitlements({'customer:moderator'});
+        expect(app.currentEntitlements, isEmpty);
+        await expectToken('refresh-entitlements', []);
+        return;
+      }
       await expectToken('initial-connect', ['premium']);
       app.setCurrentEntitlements({'premium', 'moderator'});
       await expectToken('refresh-entitlements', ['moderator', 'premium']);

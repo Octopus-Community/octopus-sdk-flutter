@@ -1,5 +1,6 @@
 package com.octopuscommunity.octopus_sdk_flutter
 
+import android.content.Intent
 import com.octopuscommunity.sdk.domain.model.Resource
 import java.io.File
 import java.nio.file.Files
@@ -51,6 +52,56 @@ class MultiPhotoBridgeTest {
 
         OctopusCreatePostActivity.cleanupPrefilledImageFiles(intent)
         assertTrue(files.none { it.exists() })
+    }
+
+    @Test
+    fun eachEditorOwnsItsImageDirectoryAndReleasesItOnDismissal() {
+        val args = mapOf("prefilledPost" to mapOf("images" to listOf(byteArrayOf(1))))
+        val first = OctopusCreatePostActivity.newIntent(context, args)
+        val second = OctopusCreatePostActivity.newIntent(context, args)
+        fun image(intent: Intent) =
+            File(OctopusCreatePostActivity.prefilledPostFromIntent(intent)!!.images.single().path!!)
+
+        val firstImage = image(first)
+        val secondImage = image(second)
+        try {
+            assertTrue(firstImage.parentFile != secondImage.parentFile)
+            OctopusCreatePostActivity.cleanupPrefilledImageFiles(first)
+            assertTrue(!firstImage.parentFile!!.exists())
+            assertTrue(secondImage.exists())
+        } finally {
+            OctopusCreatePostActivity.cleanupPrefilledImageFiles(first)
+            OctopusCreatePostActivity.cleanupPrefilledImageFiles(second)
+        }
+    }
+
+    @Test
+    fun startupReclaimsOnlySessionsAndroidCannotRestore() {
+        fun session(taskId: Int?) = EditorImageCache.create(cacheDir).also { directory ->
+            File(directory, "image.jpg").writeBytes(byteArrayOf(1))
+            if (taskId != null) EditorImageCache.recordTask(directory, taskId)
+        }
+
+        val abandoned = session(7)
+        val saved = session(8)
+        val launching = session(null)
+        val legacy = File(cacheDir, "octopus_prefilled_image42.jpg").apply { createNewFile() }
+        val unrelated = File(cacheDir, "host-image.jpg").apply { createNewFile() }
+
+        EditorImageCache.sweep(cacheDir, setOf(8)) { false }
+        assertTrue(!abandoned.exists())
+        assertTrue(File(saved, "image.jpg").exists())
+        assertTrue(launching.exists())
+        assertTrue(legacy.exists())
+
+        EditorImageCache.sweep(cacheDir, emptySet()) { pid -> pid == android.os.Process.myPid() }
+        assertTrue(launching.exists())
+        assertTrue(saved.exists()) // The OS task snapshot can predate its onCreate.
+        EditorImageCache.sweep(cacheDir, emptySet()) { false }
+        assertTrue(!saved.exists())
+        assertTrue(!launching.exists())
+        assertTrue(!legacy.exists())
+        assertTrue(unrelated.exists())
     }
 
     @Test

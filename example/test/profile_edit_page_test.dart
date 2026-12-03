@@ -13,13 +13,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _SigningApp extends AppState {
   @override
-  Future<String> createClientUserToken(String userId) async =>
-      ClientUserTokenSigner.signWith(
-        secret: 'demo-test-secret',
-        userId: userId,
-        entitlements: currentEntitlements,
-        exp: 9999999999,
-      );
+  Future<String> createClientUserToken(
+    String userId,
+    Set<String> entitlements,
+  ) async => ClientUserTokenSigner.signWith(
+    secret: 'demo-test-secret',
+    userId: userId,
+    entitlements: entitlements,
+    exp: 9999999999,
+  );
 }
 
 void main() {

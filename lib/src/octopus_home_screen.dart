@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'octopus_view_visibility.dart';
@@ -114,6 +113,9 @@ class OctopusHomeScreen extends StatefulWidget {
   ///
   /// The parameter is the field that has been asked to be edited by the user.
   /// Null if the user tapped on "Edit my profile".
+  ///
+  /// The native view checks for a handler at creation. When changing between
+  /// a null and a non-null handler, recreate the view with a new [Key].
   final Function(String?)? onModifyUser;
 
   /// Callback invoked when the user taps **any** profile inside the community —
@@ -162,6 +164,9 @@ class OctopusHomeScreen extends StatefulWidget {
   /// open it in the default browser.
   ///
   /// When not set, all URLs are handled by the SDK (default behavior).
+  /// On iOS, the native SDK reports the URL without the originating view. While
+  /// multiple community views are attached to a window, links open in the
+  /// native browser, even if another screen covers one of those views.
   final UrlOpeningStrategy Function(String)? onNavigateToUrl;
 
   /// Push notification whose deep-link target the native view should open.
@@ -437,11 +442,10 @@ class _OctopusHomeScreenState extends State<OctopusHomeScreen> {
     // Listen for events from native code
     _eventSubscription = OctopusSDK.eventStream.listen(
       (event) {
-        // Tagged Android callbacks belong to their embedded view. Untagged
+        // Tagged callbacks belong to their embedded view. Untagged
         // callbacks from the native create-post editor keep global routing,
-        // as do SDK analytics (including screenDisplayed) and iOS callbacks.
-        if (defaultTargetPlatform == TargetPlatform.android &&
-            event.containsKey('viewId') &&
+        // as do SDK analytics (including screenDisplayed).
+        if (event.containsKey('viewId') &&
             event['event'] != 'sdkEvent' &&
             (_viewId == null || event['viewId'] != _viewId)) {
           return;
@@ -454,7 +458,13 @@ class _OctopusHomeScreenState extends State<OctopusHomeScreen> {
         } else if (event['event'] == 'navigateToUrl') {
           final url = event['url'] as String?;
           if (url != null) {
-            widget.onNavigateToUrl?.call(url);
+            unawaited(
+              OctopusViewEventScope.handleUrl(
+                url,
+                event['viewId'] as int?,
+                widget.onNavigateToUrl,
+              ),
+            );
           }
         } else if (event['event'] == 'navigateToProfile') {
           // The native side only emits this when the host opted in, and never

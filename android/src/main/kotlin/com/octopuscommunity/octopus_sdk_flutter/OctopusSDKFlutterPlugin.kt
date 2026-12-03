@@ -7,8 +7,9 @@ import android.util.Base64
 import android.util.Log
 import com.octopuscommunity.sdk.ApiServer
 import com.octopuscommunity.sdk.InternalOctopusApi
-import com.octopuscommunity.sdk.SdkFamily
+import com.octopuscommunity.sdk.OctopusLifecycle
 import com.octopuscommunity.sdk.OctopusSDK
+import com.octopuscommunity.sdk.SdkFamily
 import com.octopuscommunity.sdk.domain.model.ClientPost
 import com.octopuscommunity.sdk.domain.model.ClientUser
 import com.octopuscommunity.sdk.domain.model.CommunityConfig
@@ -39,7 +40,7 @@ import com.octopuscommunity.sdk.domain.repository.GroupFollowUnfollowError
 import com.octopuscommunity.sdk.domain.repository.RefreshEntitlementsError
 import com.octopuscommunity.sdk.domain.repository.SetReactionError
 import java.util.Date
-import java.util.concurrent.atomic.AtomicLong
+import java.util.UUID
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -49,11 +50,16 @@ import io.flutter.plugin.common.MethodChannel.Result
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,9 +80,6 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     // that belongs to another FlutterEngine.
     private var listeningSink: EventChannel.EventSink? = null
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    // Accessed on Main. Avatar preparation suspends while IO runs, so a later
-    // session call must invalidate a connect that has not reached the SDK yet.
-    private var connectionGeneration = 0L
     // All avatar file operations run on IO. Keep disconnect's cache sweep from
     // deleting a file another connection is still preparing or using.
     private val profilePictureLock = Any()
@@ -88,17 +91,8 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     private var groupsJob: Job? = null
     private var connectionStateJob: Job? = null
     private var eventsJob: Job? = null
+    private var observedGraph: Any? = null
     private var isInitialisedJob: Job? = null
-
-    // Pending client-user-token requests, keyed by the in-flight requestId. The
-    // persistent connectUser tokenProvider lambda registered via
-    // `connectUser` parks a CompletableDeferred here and
-    // awaits it; the Dart `provideClientUserToken` reply completes it. The
-    // native SDK calls the lambda initially and on every subsequent refresh
-    // (e.g. `refreshEntitlements()`), so each invocation gets a fresh
-    // requestId and parks its own deferred — concurrent refreshes won't race.
-    private val clientUserTokenDeferreds = ConcurrentHashMap<String, CompletableDeferred<String>>()
-    private val clientUserTokenRequestCounter = AtomicLong(0)
 
     // Active client-object-post observation jobs, keyed by the Dart-supplied
     // observationId (one per getClientObjectRelatedPostFlow subscription).
@@ -106,8 +100,22 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     private val communityDataJobs = ConcurrentHashMap<String, Job>()
 
     companion object {
+        // The native SDK is process-wide. Engine callbacks run on Main; do not
+        // let another engine log out while the native exchange can still commit.
+        private var connectionGeneration = 0L
+        private val sessionChanges = Mutex()
+        // SSO providers survive reconnect attempts until replaced. Logout retires
+        // all providers, even if a second Flutter engine issued the method call.
+        private var logoutGeneration = 0L
+        private data class PendingClientToken(val owner: OctopusSDKFlutterPlugin, val reply: CompletableDeferred<String>)
+        private val clientUserTokenDeferreds = mutableMapOf<String, PendingClientToken>()
+        private var clientUserTokenRequestCounter = 0L
+
         @Volatile
         private var INSTANCE: OctopusSDKFlutterPlugin? = null
+
+        // Initialization is process-wide, including across FlutterEngine instances.
+        private var pendingInitialization: Job? = null
 
         fun getInstance(): OctopusSDKFlutterPlugin? = INSTANCE
 
@@ -135,62 +143,111 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
             Log.d("OctopusSDKFlutterPlugin", "sendEvent completed")
         }
 
-        // Pending bridge-token requests, keyed by the in-flight requestId.
-        // PROCESS-STATIC (not per-instance) so a separately-launched
-        // [OctopusCreatePostActivity] — which holds no plugin reference — and a
-        // secondary FlutterEngine share the same in-flight set, the same
-        // reasoning as the process-static event emitter above. The suspend
-        // provider parks a CompletableDeferred here and awaits it; the Dart
-        // `provideBridgeToken` reply completes it. Concurrent: the requestId
-        // scopes each request, and the lambda may run off the main thread while
-        // the reply arrives on it.
-        internal val bridgeTokenDeferreds =
-            ConcurrentHashMap<String, CompletableDeferred<String?>>()
+        // Activity intents carry only this opaque engine identity across recreation.
+        private val bridgeEngines = java.util.WeakHashMap<OctopusSDKFlutterPlugin, String>()
 
-        /**
-         * Runs the native→Dart bridge-token round-trip for [requestId]: parks a
-         * deferred, emits a `bridgeTokenRequest` event carrying [fingerprint],
-         * and awaits the matching `provideBridgeToken` reply (the host returns
-         * `null` when no signature is needed). Shared by
-         * [fetchOrCreateClientObjectRelatedPost] and the create-post editor's
-         * bridge-share signer ([OctopusCreatePostActivity]).
-         */
-        internal suspend fun requestBridgeToken(
-            requestId: String,
-            fingerprint: String
-        ): String? {
-            val deferred = CompletableDeferred<String?>()
-            bridgeTokenDeferreds[requestId] = deferred
-            return try {
-                // The event sink must be touched on the main thread.
-                withContext(Dispatchers.Main) {
-                    sendEvent(
-                        "bridgeTokenRequest",
-                        mapOf("requestId" to requestId, "fingerprint" to fingerprint)
-                    )
-                }
-                val reply = withTimeoutOrNull(CLIENT_USER_TOKEN_TIMEOUT_MS) {
-                    // Keep explicit replies distinct from a timeout for diagnostics;
-                    // both an explicit null and a timeout return no bridge token.
-                    BridgeTokenReply(deferred.await())
-                }
-                if (reply != null) reply.token else {
-                    Log.w("OctopusSdkFlutter", "Bridge token request timed out")
-                    null
-                }
-            } finally {
-                bridgeTokenDeferreds.remove(requestId)
+        internal fun bridgeOwner(id: String?): OctopusSDKFlutterPlugin? =
+            bridgeEngines.entries.firstOrNull { it.value == id }?.key
+
+        // Signers capture this identity at fetch or editor launch, including across Activity recreation.
+        private var signingGeneration = UUID.randomUUID().toString()
+        private var signingGraph: java.lang.ref.WeakReference<Any>? = null
+
+        @OptIn(InternalOctopusApi::class)
+        internal val bridgeTokenSessionId: String
+            get() {
+                synchronizeSigningGraph()
+                return signingGeneration
             }
+
+        @OptIn(InternalOctopusApi::class)
+        private fun synchronizeSigningGraph() {
+            val current = OctopusLifecycle.container.value
+            val previous = signingGraph
+            if (previous != null && (current == null || previous.get() !== current)) {
+                invalidateBridgeSigners()
+            }
+            if (current == null) signingGraph = null
+            else if (previous?.get() !== current) signingGraph = java.lang.ref.WeakReference(current)
+        }
+
+        private fun invalidateBridgeSigners() {
+            signingGeneration = UUID.randomUUID().toString()
+            bridgeEngines.keys.toList().forEach { it.retireBridgeSigners() }
+        }
+    }
+
+    private val engineId = UUID.randomUUID().toString()
+    private val activeBridgeProviders = mutableSetOf<String>()
+    internal val bridgeTokenDeferreds = mutableMapOf<String, CompletableDeferred<String?>>()
+    private var editorProvider: String? = null
+
+    private fun emitToEngine(name: String, data: Map<String, Any?>? = null) {
+        listeningSink?.success(mapOf("event" to name) + data.orEmpty())
+    }
+
+    private fun retireBridgeSigners() {
+        val retired = activeBridgeProviders.toList()
+        activeBridgeProviders.clear()
+        editorProvider = null
+        val pending = bridgeTokenDeferreds.values.toList()
+        bridgeTokenDeferreds.clear()
+        pending.forEach { it.completeExceptionally(BridgeSigningSessionEnded()) }
+        if (retired.isNotEmpty()) emitToEngine("bridgeSigningSessionEnded", mapOf("providerIds" to retired))
+    }
+
+    internal fun editorClosed(id: String) {
+        if (id != editorProvider) return
+        editorProvider = null
+        activeBridgeProviders.remove(id)
+        emitToEngine("createPostEditorClosed", mapOf("requestId" to id))
+    }
+
+    /**
+     * Runs the native→Dart bridge-token round-trip for [requestId]: parks a
+     * deferred, emits a `bridgeTokenRequest` event carrying [fingerprint],
+     * and awaits the matching `provideBridgeToken` reply (the host returns
+     * `null` when no signature is needed). Shared by
+     * [fetchOrCreateClientObjectRelatedPost] and the create-post editor's
+     * bridge-share signer ([OctopusCreatePostActivity]).
+     */
+    internal suspend fun requestBridgeToken(
+        requestId: String,
+        fingerprint: String,
+        sessionId: String
+    ): String? = withContext(Dispatchers.Main) {
+        if (sessionId != bridgeTokenSessionId) throw BridgeSigningSessionEnded()
+        val deferred = CompletableDeferred<String?>()
+        val replyId = UUID.randomUUID().toString()
+        bridgeTokenDeferreds[replyId] = deferred
+        try {
+            emitToEngine(
+                "bridgeTokenRequest",
+                mapOf("requestId" to requestId, "replyId" to replyId, "fingerprint" to fingerprint)
+            )
+            val reply = withTimeoutOrNull(CLIENT_USER_TOKEN_TIMEOUT_MS) {
+                // Keep explicit replies distinct from a timeout for diagnostics;
+                // both an explicit null and a timeout return no bridge token.
+                BridgeTokenReply(deferred.await())
+            }
+            if (reply != null) reply.token else {
+                Log.w("OctopusSdkFlutter", "Bridge token request timed out")
+                null
+            }
+        } finally {
+            bridgeTokenDeferreds.remove(replyId)
         }
     }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
+        bridgeEngines[this] = engineId
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "octopus_sdk_flutter")
         channel.setMethodCallHandler(this)
         eventChannel =
             EventChannel(flutterPluginBinding.binaryMessenger, "octopus_sdk_flutter/events")
         eventChannel.setStreamHandler(this)
         context = flutterPluginBinding.applicationContext
+        scope.launch(Dispatchers.IO) { EditorImageCache.checkAtStartup(context) }
         INSTANCE = this
 
         // No emitter wiring here: [OctopusEventEmitter] is a process-static
@@ -200,7 +257,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         // Register platform view factory for embedded Octopus UI
         flutterPluginBinding.platformViewRegistry.registerViewFactory(
             "octopus_sdk_flutter/native_view",
-            OctopusEmbeddedView.Factory(flutterPluginBinding.binaryMessenger)
+            OctopusEmbeddedView.Factory(flutterPluginBinding.binaryMessenger, ::emitToEngine)
         )
 
         // Track the SDK init state from attach (it is process-static and
@@ -225,8 +282,11 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     @OptIn(InternalOctopusApi::class)
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
-            "connectUser", "disconnectUser",
-            "initialize", "switchCommunity", "reset", "stop" -> connectionGeneration += 1
+            "connectUser", "initialize", "switchCommunity" -> connectionGeneration += 1
+            "disconnectUser", "reset", "stop" -> {
+                connectionGeneration += 1
+                invalidateBridgeSigners()
+            }
         }
         when (call.method) {
             "getPlatformVersion" -> {
@@ -356,6 +416,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
                     ?: return result.error("INVALID_ARGS", "requestId is required", null)
                 val token = call.argument<String?>("token")
                 // Complete the parked request (the lambda's finally removes it).
+                synchronizeSigningGraph()
                 bridgeTokenDeferreds[requestId]?.complete(token)
                 result.success(null)
             }
@@ -837,6 +898,18 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     }
 
     @OptIn(InternalOctopusApi::class)
+    private fun supersedePendingInitialization() {
+        val pending = pendingInitialization ?: return
+        pendingInitialization = null
+        pending.cancel()
+        if (OctopusLifecycle.container.value == null) {
+            // Native initialize can retry in its own scope after graph retirement.
+            // Invalidate that retry before attributing a new graph to this call.
+            OctopusSDK.stop()
+        }
+    }
+
+    @OptIn(InternalOctopusApi::class)
     private fun initializeOctopusSdk(call: MethodCall, result: Result) {
         try {
             val apiKey = call.argument<String>("apiKey")
@@ -847,23 +920,44 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
             val connectionMode = connectionModeFor(
                 appManagedFields = parseAppManagedFields(call),
             )
+            val apiServer = parseApiServer(call)
 
+            supersedePendingInitialization()
             OctopusSDK.setSdkFamily(SdkFamily.FLUTTER, version = wrapperVersion)
             OctopusSDK.initialize(
                 context = context,
                 apiKey = apiKey,
                 connectionMode = connectionMode,
-                apiServer = parseApiServer(call)
+                apiServer = apiServer
             )
-
-            startNotSeenNotificationsCollection()
-            startHasAccessToCommunityCollection()
-            startCommunityAccessDeniedReasonCollection()
-            startProfileCollection()
-            startGroupsCollection()
-            startConnectionStateCollection()
-            startEventsCollection()
-            result.success(null)
+            // initialize() may return before the previous graph finishes retiring.
+            // A live graph may also be reused by a host that already initialized
+            // the native SDK. The native API returns Unit for both reuse and a
+            // refusal before replacement, so readiness is the available signal.
+            pendingInitialization = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val ready = (OctopusSDK.isInitialised && OctopusLifecycle.container.value != null) ||
+                        withTimeoutOrNull(NATIVE_INITIALIZATION_TIMEOUT_MS) {
+                            combine(OctopusLifecycle.container, OctopusSDK.isInitialisedFlow) { container, initialized ->
+                                container != null && initialized
+                            }.first { it }
+                        } == true
+                    if (ready) {
+                        // Dart starts a new replay window even when native keeps the same graph.
+                        refreshSessionCollections(replay = true)
+                        result.success(null)
+                    } else {
+                        if (OctopusLifecycle.container.value == null) OctopusSDK.stop()
+                        result.error("INITIALIZATION_ERROR", "The native SDK did not become ready within 10 seconds", null)
+                    }
+                } catch (e: CancellationException) {
+                    result.error("INITIALIZATION_ERROR", "Initialization was superseded", null)
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("OctopusSdkFlutter", "Error confirming Octopus SDK initialization", e)
+                    result.error("INITIALIZATION_ERROR", e.message, null)
+                }
+            }
         } catch (e: Exception) {
             Log.e("OctopusSdkFlutter", "Error initializing Octopus SDK", e)
             result.error("INITIALIZATION_ERROR", e.message, null)
@@ -884,14 +978,15 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
             appManagedFields = parseAppManagedFields(call),
         )
         val apiServer = try {
-            parseApiServer(call)
+            parseApiServer(call).also { supersedePendingInitialization() }
         } catch (e: Exception) {
             return result.error("SWITCH_COMMUNITY_ERROR", e.message, null)
         }
 
-        scope.launch {
+        pendingInitialization = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 OctopusSDK.setSdkFamily(SdkFamily.FLUTTER, version = wrapperVersion)
+                val previousContainer = OctopusLifecycle.container.value
                 OctopusSDK.switchCommunity(
                     context = context,
                     apiKey = apiKey,
@@ -899,19 +994,57 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
                     apiServer = apiServer
                 )
 
-                startNotSeenNotificationsCollection()
-                startHasAccessToCommunityCollection()
-                startCommunityAccessDeniedReasonCollection()
-                startProfileCollection()
-                startGroupsCollection()
-                startConnectionStateCollection()
-                startEventsCollection()
-                result.success(null)
+                // switchCommunity awaits its deferred retry. On refusal the old
+                // graph can still be live, so its ready flag alone is insufficient.
+                val currentContainer = OctopusLifecycle.container.value
+                if (currentContainer == null || currentContainer === previousContainer || !OctopusSDK.isInitialised) {
+                    result.error("SWITCH_COMMUNITY_ERROR", "The native SDK did not switch community", null)
+                } else {
+                    refreshSessionCollections()
+                    result.success(null)
+                }
+            } catch (e: CancellationException) {
+                result.error("SWITCH_COMMUNITY_ERROR", "Community switch was superseded", null)
+                throw e
             } catch (e: Exception) {
                 Log.e("OctopusSdkFlutter", "Error switching community", e)
                 result.error("SWITCH_COMMUNITY_ERROR", e.message, null)
             }
         }
+    }
+
+    @OptIn(InternalOctopusApi::class)
+    private fun refreshSessionCollections(replay: Boolean = false) {
+        synchronizeSigningGraph()
+        if (listeningSink == null) return
+        val graph = OctopusLifecycle.container.value.takeIf { OctopusSDK.isInitialised }
+        if (graph === observedGraph && !replay) return
+        if (observedGraph != null) {
+            cancelSessionCollections()
+            if (graph != null && graph !== observedGraph) {
+                emitToEngine("isInitialisedChanged", mapOf("isInitialised" to false))
+            }
+        }
+        observedGraph = graph
+        emitToEngine("isInitialisedChanged", mapOf("isInitialised" to (graph != null)))
+        if (graph == null) return
+        startNotSeenNotificationsCollection()
+        startHasAccessToCommunityCollection()
+        startCommunityAccessDeniedReasonCollection()
+        startProfileCollection()
+        startGroupsCollection()
+        startConnectionStateCollection()
+        startEventsCollection()
+    }
+
+    private fun cancelSessionCollections() {
+        notSeenNotificationsJob?.cancel()
+        hasAccessToCommunityJob?.cancel()
+        communityAccessDeniedReasonJob?.cancel()
+        profileJob?.cancel()
+        groupsJob?.cancel()
+        connectionStateJob?.cancel()
+        eventsJob?.cancel()
     }
 
     /// Disconnects the user and clears cached data; the SDK stays initialized.
@@ -930,18 +1063,15 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     /// Stops the SDK and releases resources; the SDK becomes uninitialized.
     private fun stop(result: Result) {
         try {
-            notSeenNotificationsJob?.cancel()
-            hasAccessToCommunityJob?.cancel()
-            communityAccessDeniedReasonJob?.cancel()
-            profileJob?.cancel()
-            groupsJob?.cancel()
-            connectionStateJob?.cancel()
-            eventsJob?.cancel()
+            pendingInitialization?.cancel()
+            pendingInitialization = null
+            cancelSessionCollections()
             clientObjectPostJobs.values.forEach { it.cancel() }
             clientObjectPostJobs.clear()
             communityDataJobs.values.forEach { it.cancel() }
             communityDataJobs.clear()
             OctopusSDK.stop()
+            refreshSessionCollections()
             result.success(null)
         } catch (e: Exception) {
             Log.e("OctopusSdkFlutter", "Error stopping Octopus SDK", e)
@@ -981,56 +1111,27 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         val bio = call.argument<String>("bio")
         val picture = call.argument<String>("picture")
         val generation = connectionGeneration
+        val loginGeneration = logoutGeneration
         scope.launch {
             var sdkPicture: Resource? = null
             try {
                 withContext(Dispatchers.IO) { sdkPicture = toSdkImage(picture) }
-                if (!checkConnectionGeneration(generation, result)) return@launch
-                val clientUser = ClientUser(
-                    userId = userId,
-                    profile = ClientUser.Profile(
-                        nickname = nickname,
-                        bio = bio,
-                        picture = sdkPicture
+                sessionChanges.withLock {
+                    if (!checkConnectionGeneration(generation, result)) return@launch
+                    val clientUser = ClientUser(
+                        userId = userId,
+                        profile = ClientUser.Profile(
+                            nickname = nickname,
+                            bio = bio,
+                            picture = sdkPicture
+                        )
                     )
-                )
-                val connectResult = OctopusSDK.connectUser(
-                    user = clientUser,
-                    tokenProvider = {
-                        val requestId =
-                            "clientUserToken_${clientUserTokenRequestCounter.incrementAndGet()}"
-                        val deferred = CompletableDeferred<String>()
-                        clientUserTokenDeferreds[requestId] = deferred
-                        try {
-                            sendEvent(
-                                "clientUserTokenRequest",
-                                mapOf(
-                                    "providerId" to providerId,
-                                    "requestId" to requestId,
-                                )
-                            )
-                            // Bound the round-trip: a Dart side that never
-                            // replies (host bug, provider hanging on a dead
-                            // network call) would otherwise park this
-                            // coroutine forever, and with it the caller's
-                            // Future. This native SDK refuses an empty token
-                            // locally, as ClientUserError.MissingToken, so a
-                            // timeout surfaces through the normal typed path.
-                            withTimeoutOrNull(CLIENT_USER_TOKEN_TIMEOUT_MS) {
-                                deferred.await()
-                            } ?: run {
-                                Log.w(
-                                    "OctopusSdkFlutter",
-                                    "Client user token request $requestId timed out"
-                                )
-                                ""
-                            }
-                        } finally {
-                            clientUserTokenDeferreds.remove(requestId)
-                        }
-                    }
-                )
-                result.success(encodeOctopusResult(connectResult, ::encodeClientUserError))
+                    val connectResult = OctopusSDK.connectUser(
+                        user = clientUser,
+                        tokenProvider = { requestClientUserToken(providerId, loginGeneration) }
+                    )
+                    result.success(encodeOctopusResult(connectResult, ::encodeClientUserError))
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1042,6 +1143,21 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         }
     }
 
+    private suspend fun requestClientUserToken(providerId: String, generation: Long): String =
+        withContext(Dispatchers.Main) {
+            if (generation != logoutGeneration) return@withContext ""
+            val requestId = "clientUserToken_${++clientUserTokenRequestCounter}"
+            val deferred = CompletableDeferred<String>()
+            val sink = listeningSink ?: return@withContext ""
+            clientUserTokenDeferreds[requestId] = PendingClientToken(this@OctopusSDKFlutterPlugin, deferred)
+            try {
+                sink.success(mapOf("event" to "clientUserTokenRequest", "providerId" to providerId, "requestId" to requestId))
+                withTimeoutOrNull(CLIENT_USER_TOKEN_TIMEOUT_MS) { deferred.await() } ?: ""
+            } finally {
+                clientUserTokenDeferreds.remove(requestId)
+            }
+        }
+
     /// Resumes the parked client-user-token request with the freshly-signed
     /// JWT (or an empty string when the Dart side couldn't sign — this native
     /// SDK refuses an empty token locally, as `ClientUserError.MissingToken`).
@@ -1049,14 +1165,18 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         val requestId = call.argument<String>("requestId")
             ?: return result.error("INVALID_ARGS", "requestId is required", null)
         val token = call.argument<String>("token") ?: ""
-        clientUserTokenDeferreds[requestId]?.complete(token)
+        clientUserTokenDeferreds[requestId]?.takeIf { it.owner === this }?.reply?.complete(token)
         result.success(null)
     }
 
     private fun disconnectUser(result: Result) {
+        logoutGeneration += 1
+        val pending = clientUserTokenDeferreds.values.toList()
+        clientUserTokenDeferreds.clear()
+        pending.forEach { it.reply.complete("") }
         scope.launch {
             try {
-                OctopusSDK.disconnectUser()
+                sessionChanges.withLock { OctopusSDK.disconnectUser() }
                 result.success(null)
             } catch (e: Exception) {
                 Log.e("OctopusSdkFlutter", "Error disconnecting user", e)
@@ -1097,9 +1217,15 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         }
         try {
             val intent = OctopusCreatePostActivity.newIntent(context, args)
+            intent.putExtra(OctopusCreatePostActivity.EXTRA_BRIDGE_ENGINE_ID, engineId)
+            val providerId = args?.get("bridgeTokenRequestId") as? String
+            editorProvider?.let(::editorClosed)
+            editorProvider = providerId
+            providerId?.let(activeBridgeProviders::add)
             try {
                 context.startActivity(intent)
             } catch (e: Exception) {
+                providerId?.let(::editorClosed)
                 OctopusCreatePostActivity.cleanupIconFiles(intent)
                 OctopusCreatePostActivity.cleanupPrefilledImageFiles(intent)
                 throw e
@@ -1207,18 +1333,25 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         }
 
         val tokenProvider: (suspend (String) -> String?)? = if (hasTokenProvider) {
-            { fingerprint -> requestBridgeToken(requestId, fingerprint) }
+            val sessionId = bridgeTokenSessionId
+            activeBridgeProviders.add(requestId)
+            val signer: suspend (String) -> String? = { fingerprint -> requestBridgeToken(requestId, fingerprint, sessionId) }
+            signer
         } else null
 
         scope.launch {
             try {
                 val res = OctopusSDK.fetchOrCreateClientObjectRelatedPost(decoded.clientPost, tokenProvider)
                 result.success(encodeOctopusPostResult(res))
+            } catch (e: BridgeSigningSessionEnded) {
+                result.success(mapOf("type" to "failure", "kind" to "statusError", "code" to -1,
+                    "description" to "Bridge signing session ended"))
             } catch (e: Exception) {
                 result.error("FETCH_OR_CREATE_ERROR", e.message, null)
             } finally {
                 // The native call reads the local images while it runs and keeps no reference to
                 // them afterwards, so a post carrying several leaves none of them behind.
+                activeBridgeProviders.remove(requestId)
                 decoded.deleteTempFiles()
             }
         }
@@ -1514,11 +1647,19 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
 
     // endregion
 
+    @OptIn(InternalOctopusApi::class)
+    private fun emitSessionEvent(name: String, data: Map<String, Any?>) {
+        // The host can replace its graph before Main receives the readiness notification.
+        if (observedGraph != null && observedGraph === OctopusLifecycle.container.value && OctopusSDK.isInitialised) {
+            emitToEngine(name, data)
+        }
+    }
+
     private fun startNotSeenNotificationsCollection() {
         notSeenNotificationsJob?.cancel()
         notSeenNotificationsJob = scope.launch {
             OctopusSDK.notSeenNotificationsCount.collect { count ->
-                sendEvent(
+                emitSessionEvent(
                     "notSeenNotificationsCountChanged",
                     mapOf("count" to count)
                 )
@@ -1530,7 +1671,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         hasAccessToCommunityJob?.cancel()
         hasAccessToCommunityJob = scope.launch {
             OctopusSDK.hasAccessToCommunity.collect { hasAccess ->
-                sendEvent(
+                emitSessionEvent(
                     "hasAccessToCommunityChanged",
                     mapOf("hasAccess" to hasAccess)
                 )
@@ -1548,7 +1689,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         communityAccessDeniedReasonJob?.cancel()
         communityAccessDeniedReasonJob = scope.launch {
             OctopusSDK.communityAccessDeniedReason.collect { reason ->
-                sendEvent(
+                emitSessionEvent(
                     "communityAccessDeniedReasonChanged",
                     mapOf("reason" to reason?.name)
                 )
@@ -1560,7 +1701,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         profileJob?.cancel()
         profileJob = scope.launch {
             OctopusSDK.profile.collect { profile ->
-                sendEvent(
+                emitSessionEvent(
                     "profileChanged",
                     mapOf(
                         "profile" to profile?.let {
@@ -1579,7 +1720,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
         groupsJob?.cancel()
         groupsJob = scope.launch {
             OctopusSDK.groups.collect { groups ->
-                sendEvent(
+                emitSessionEvent(
                     "groupsChanged",
                     mapOf(
                         "groups" to groups.map {
@@ -1609,7 +1750,7 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
                         "isGuest" to state.isGuest
                     )
                 }
-                sendEvent("connectionStateChanged", payload)
+                emitSessionEvent("connectionStateChanged", payload)
             }
         }
     }
@@ -1620,26 +1761,19 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
             OctopusSDK.events.collect { event ->
                 val data = serializeEvent(event)
                 if (data != null) {
-                    sendEvent("sdkEvent", data)
+                    emitSessionEvent("sdkEvent", data)
                 }
             }
         }
     }
 
-    /// Collects the process-static [OctopusSDK.isInitialisedFlow] for the whole
-    /// plugin lifetime (independent of initialize, so it also tracks the
-    /// pre-init `false` state and `stop()` transitions). Events sent before a
-    /// Dart listener attaches are dropped; [onListen] re-sends the current
-    /// snapshot so late subscribers stay accurate.
+    @OptIn(InternalOctopusApi::class)
     private fun startIsInitialisedCollection() {
         isInitialisedJob?.cancel()
         isInitialisedJob = scope.launch {
-            OctopusSDK.isInitialisedFlow.collect { isInitialised ->
-                sendEvent(
-                    "isInitialisedChanged",
-                    mapOf("isInitialised" to isInitialised)
-                )
-            }
+            combine(OctopusLifecycle.container, OctopusSDK.isInitialisedFlow) { graph, ready ->
+                graph.takeIf { ready }
+            }.collect { refreshSessionCollections() }
         }
     }
 
@@ -1925,6 +2059,8 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        retireBridgeSigners()
+        bridgeEngines.remove(this)
         channel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         // Defensively release the process-static sink so a foreground engine
@@ -1943,19 +2079,24 @@ class OctopusSDKFlutterPlugin : FlutterPlugin, MethodCallHandler, EventChannel.S
 
     // EventChannel.StreamHandler implementation
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        bridgeEngines[this] = engineId
         listeningSink = events
         OctopusEventEmitter.setEventSink(events)
         // Re-send the current init state so a listener attaching after a
         // transition (e.g. after initialize already completed) is not stuck on
         // the stale default.
-        sendEvent("isInitialisedChanged", mapOf("isInitialised" to OctopusSDK.isInitialised))
+        refreshSessionCollections(replay = true)
     }
 
     override fun onCancel(arguments: Any?) {
+        cancelSessionCollections()
+        observedGraph = null
         listeningSink?.let { OctopusEventEmitter.clearEventSink(it) }
         listeningSink = null
     }
 }
+
+internal class BridgeSigningSessionEnded : IllegalStateException("Bridge signing session ended")
 
 private data class BridgeTokenReply(val token: String?)
 
@@ -1964,6 +2105,8 @@ private data class BridgeTokenReply(val token: String?)
 /// as `ClientUserError.MissingToken`. Generous on purpose: the host's provider
 /// usually calls its own backend.
 private const val CLIENT_USER_TOKEN_TIMEOUT_MS = 60_000L
+
+private const val NATIVE_INITIALIZATION_TIMEOUT_MS = 10_000L
 
 /// Encodes a native [OctopusResult] into the platform-channel wire map shared
 /// with the Dart side: `{"type":"success"}` or

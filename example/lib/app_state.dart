@@ -1079,6 +1079,7 @@ class AppState extends ChangeNotifier {
   /// new set, the BE issues a fresh community JWT, and the published
   /// profile updates).
   void setCurrentEntitlements(Set<String> entitlements) {
+    if (usesPreSignedDemoTokens) return;
     _currentEntitlements = Set.unmodifiable(entitlements);
     notifyListeners();
   }
@@ -1307,7 +1308,6 @@ class AppState extends ChangeNotifier {
     Set<String> entitlements = const {},
     bool sendTestProfile = false,
   }) async {
-    _currentEntitlements = Set.unmodifiable(entitlements);
     final userId = effectiveUserId;
     final nickname = sendTestProfile && _testNickname.isNotEmpty
         ? _testNickname
@@ -1318,6 +1318,7 @@ class AppState extends ChangeNotifier {
         : null;
     return connectWithProfile(
       userId: userId,
+      entitlements: entitlements,
       nickname: nickname,
       bio: bio,
       picture: picture,
@@ -1326,12 +1327,12 @@ class AppState extends ChangeNotifier {
 
   /// Selects a pre-signed token, or signs locally with current entitlements.
   @protected
-  Future<String> createClientUserToken(String userId) async {
+  Future<String> createClientUserToken(
+    String userId,
+    Set<String> entitlements,
+  ) async {
     try {
-      return selectDemoUserToken(
-        userId: userId,
-        entitlements: _currentEntitlements,
-      );
+      return selectDemoUserToken(userId: userId, entitlements: entitlements);
     } on DemoUserTokenException catch (error) {
       demoLog.note(error.message);
       rethrow;
@@ -1341,15 +1342,19 @@ class AppState extends ChangeNotifier {
   /// Shared connection path for Account, scenarios and profile edits.
   Future<OctopusResult<void, ClientUserError>> connectWithProfile({
     required String userId,
+    Set<String>? entitlements,
     String? nickname,
     String? bio,
     String? picture,
   }) async {
-    // Reject expired/missing build tokens through the same result path on both
-    // platforms, before a native connection can fall back to a guest session.
-    if (octopusDemoUserTokens.isNotEmpty) {
+    final requested = entitlements == null
+        ? _currentEntitlements
+        : Set<String>.unmodifiable(entitlements);
+    // Check the requested claims before changing the active token provider’s
+    // entitlements or starting a native connection.
+    if (usesPreSignedDemoTokens) {
       try {
-        await createClientUserToken(userId);
+        await createClientUserToken(userId, requested);
       } on DemoUserTokenException catch (error) {
         final result = OctopusInvalidArguments<ClientUserError>([
           ClientUserInvalidTokenError(error.message),
@@ -1359,6 +1364,7 @@ class AppState extends ChangeNotifier {
         return result;
       }
     }
+    _currentEntitlements = requested;
     demoLog.apiCall('connectUser (tokenProvider)', {
       'userId': userId,
       'entitlements': _currentEntitlements.toList()..sort(),
@@ -1368,7 +1374,7 @@ class AppState extends ChangeNotifier {
     });
     final result = await octopus.connectUser(
       userId: userId,
-      tokenProvider: () => createClientUserToken(userId),
+      tokenProvider: () => createClientUserToken(userId, _currentEntitlements),
       nickname: nickname,
       bio: bio,
       picture: picture,

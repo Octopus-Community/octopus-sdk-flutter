@@ -97,6 +97,15 @@ class OctopusCreatePostActivity : ComponentActivity() {
             finish()
             return
         }
+        intent.getStringArrayExtra(EXTRA_IMAGE_PATHS)?.firstOrNull()?.let { path ->
+            File(path).parentFile?.let { session ->
+                try {
+                    EditorImageCache.recordTask(session, taskId)
+                } catch (_: java.io.IOException) {
+                    Log.w(TAG, "Could not record the editor task for image cleanup")
+                }
+            }
+        }
         enableEdgeToEdge()
 
         val info = buildInfoFromIntent(intent)
@@ -266,6 +275,9 @@ class OctopusCreatePostActivity : ComponentActivity() {
         // the prefilled photos after that: the editor publishes from its ViewModel, which goes with
         // the activity.
         if (isFinishing) {
+            intent.getStringExtra(EXTRA_BRIDGE_TOKEN_REQUEST_ID)?.let { id ->
+                OctopusSDKFlutterPlugin.bridgeOwner(intent.getStringExtra(EXTRA_BRIDGE_ENGINE_ID))?.editorClosed(id)
+            }
             cleanupIconFiles(intent)
             cleanupPrefilledImageFiles(intent)
         }
@@ -304,8 +316,11 @@ class OctopusCreatePostActivity : ComponentActivity() {
         intent: Intent
     ): (suspend (bridgeFingerprint: String) -> String?)? {
         val requestId = intent.getStringExtra(EXTRA_BRIDGE_TOKEN_REQUEST_ID) ?: return null
+        val sessionId = intent.getStringExtra(EXTRA_BRIDGE_SESSION_ID).orEmpty()
+        val owner = OctopusSDKFlutterPlugin.bridgeOwner(intent.getStringExtra(EXTRA_BRIDGE_ENGINE_ID))
         return { fingerprint ->
-            OctopusSDKFlutterPlugin.requestBridgeToken(requestId, fingerprint)
+            if (owner == null) throw BridgeSigningSessionEnded()
+            owner.requestBridgeToken(requestId, fingerprint, sessionId)
         }
     }
 
@@ -313,6 +328,8 @@ class OctopusCreatePostActivity : ComponentActivity() {
         private const val TAG = "OctopusSdkFlutter"
         private const val EXTRA_TEXT = "octopus.text"
         private const val EXTRA_BRIDGE_TOKEN_REQUEST_ID = "octopus.bridgeTokenRequestId"
+        internal const val EXTRA_BRIDGE_ENGINE_ID = "octopus.bridgeEngineId"
+        private const val EXTRA_BRIDGE_SESSION_ID = "octopus.bridgeSessionId"
         private const val EXTRA_TOPIC_ID = "octopus.topicId"
         private const val EXTRA_IMAGE_PATHS = "octopus.imagePaths"
         private const val EXTRA_CTA_URL = "octopus.ctaUrl"
@@ -355,6 +372,7 @@ class OctopusCreatePostActivity : ComponentActivity() {
             // a suspend lambda from it that calls back into Dart at publish time.
             (args["bridgeTokenRequestId"] as? String)?.let {
                 intent.putExtra(EXTRA_BRIDGE_TOKEN_REQUEST_ID, it)
+                intent.putExtra(EXTRA_BRIDGE_SESSION_ID, OctopusSDKFlutterPlugin.bridgeTokenSessionId)
             }
 
             @Suppress("UNCHECKED_CAST")
@@ -393,7 +411,7 @@ class OctopusCreatePostActivity : ComponentActivity() {
             parseIconSources(args["icons"]).forEach { (slot, source) ->
                 iconOrDefault(slot) {
                     iconBytes(slot, source)?.let { bytes ->
-                        materializeImage(context, bytes, "octopus_icon_")
+                        materializeImage(context.cacheDir, bytes, "octopus_icon_")
                     }
                 }?.let { path -> iconBundle.putString(slot, path) }
             }
@@ -479,9 +497,9 @@ class OctopusCreatePostActivity : ComponentActivity() {
 
         /** Deletes the temp files [newIntent] wrote the prefilled images to. */
         internal fun cleanupPrefilledImageFiles(intent: Intent) {
-            intent.getStringArrayExtra(EXTRA_IMAGE_PATHS)?.forEach { path ->
-                if (!File(path).delete()) Log.w(TAG, "Could not remove a cached prefilled image")
-            }
+            val paths = intent.getStringArrayExtra(EXTRA_IMAGE_PATHS) ?: return
+            paths.forEach { path -> File(path).delete() }
+            paths.firstOrNull()?.let { File(it).parentFile?.let(EditorImageCache::release) }
         }
 
         /**
@@ -489,17 +507,15 @@ class OctopusCreatePostActivity : ComponentActivity() {
          * and returns their paths. A failure removes the files already written before rethrowing.
          */
         private fun materializeImages(context: Context, rawImages: Any?): List<String> {
-            val paths = mutableListOf<String>()
-            try {
-                (rawImages as? List<*>).orEmpty().forEach { raw ->
-                    val bytes = raw as? ByteArray
-                    if (bytes != null && bytes.isNotEmpty()) paths += materializeImage(context, bytes)
-                }
+            val images = (rawImages as? List<*>).orEmpty().filterIsInstance<ByteArray>().filter { it.isNotEmpty() }
+            if (images.isEmpty()) return emptyList()
+            val session = EditorImageCache.create(context.cacheDir)
+            return try {
+                images.map { materializeImage(session, it) }
             } catch (e: Exception) {
-                paths.forEach { File(it).delete() }
+                session.deleteRecursively()
                 throw e
             }
-            return paths
         }
 
         internal fun cleanupIconFiles(intent: Intent) {
@@ -512,9 +528,9 @@ class OctopusCreatePostActivity : ComponentActivity() {
             }
         }
 
-        private fun materializeImage(context: Context, bytes: ByteArray, prefix: String = "octopus_prefilled_image"): String {
+        private fun materializeImage(directory: File, bytes: ByteArray, prefix: String = "octopus_prefilled_image"): String {
             val ext = imageExtensionFor(bytes)
-            val tempFile = File.createTempFile(prefix, ext, context.cacheDir)
+            val tempFile = File.createTempFile(prefix, ext, directory)
             try {
                 tempFile.writeBytes(bytes)
             } catch (e: Exception) {

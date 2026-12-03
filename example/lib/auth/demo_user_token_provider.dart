@@ -33,6 +33,11 @@ String selectDemoUserToken({
     try {
       final tokens = jsonDecode(preSignedTokens);
       if (tokens is! Map<String, dynamic>) throw invalid;
+      if (tokens.isEmpty) {
+        throw const DemoUserTokenException(
+          'This build has no demo SSO tokens.',
+        );
+      }
       final token = tokens[userId];
       if (token == null) {
         throw const DemoUserTokenException(
@@ -53,6 +58,11 @@ String selectDemoUserToken({
       if ((payload['exp'] as int) <= seconds) {
         throw const DemoUserTokenException(
           "This build's demo tokens expired. Install a newer build.",
+        );
+      }
+      if (entitlements.isNotEmpty) {
+        throw const DemoUserTokenException(
+          'Pre-signed demo tokens have no entitlements. Use a locally signed build for entitlement presets.',
         );
       }
       return token;

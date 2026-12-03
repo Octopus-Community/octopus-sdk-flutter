@@ -7,18 +7,52 @@ import Combine
 import OSLog
 
 
+// A native SDK can be shared by more than one Flutter engine. All access from
+// the method handlers and provider registration runs on the main queue.
+final class SSOSessionChanges {
+  private static let sessions = NSMapTable<AnyObject, SSOSessionChanges>(
+    keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+  private var tail: Task<Void, Never>?
+  private let tokenOwners = NSHashTable<OctopusSDKFlutterPlugin>.weakObjects()
+  private(set) var logoutGeneration = 0
+
+  static func forSDK(_ sdk: AnyObject) -> SSOSessionChanges {
+    if let session = sessions.object(forKey: sdk) { return session }
+    let session = SSOSessionChanges()
+    sessions.setObject(session, forKey: sdk)
+    return session
+  }
+
+  func enqueue(_ operation: @escaping @MainActor () async -> Void) {
+    let previous = tail
+    tail = Task { @MainActor in
+      await previous?.value
+      await operation()
+    }
+  }
+
+  func registerTokenOwner(_ owner: OctopusSDKFlutterPlugin) {
+    tokenOwners.add(owner)
+  }
+
+  func retireTokens() {
+    logoutGeneration += 1
+    for owner in tokenOwners.allObjects { owner.retireClientTokens(in: self) }
+    tokenOwners.removeAllObjects()
+  }
+}
+
 public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
-  private var octopus: OctopusSDK?
+  private(set) var octopus: OctopusSDK?
   private var eventChannel: FlutterEventChannel?
   private var eventSink: FlutterEventSink?
   private let eventEmitter = OctopusEventEmitter()
   private var cancellables = Set<AnyCancellable>()
-  /// Parked bridge token requests, keyed by the in-flight requestId. The
-  /// `fetchOrCreateClientObjectRelatedPost` tokenProvider block stores its
-  /// continuation here and awaits it; the Dart `provideBridgeToken` reply
-  /// resumes it. Accessed on the main thread, plus the `deinit` drain, which
-  /// the comment on `deinit` shows cannot race with it.
-  private var bridgeTokenContinuations: [String: CheckedContinuation<String?, Never>] = [:]
+  // Main-queue state. One editor can request multiple signatures, so each
+  // invocation has its own reply ID, independent of its Dart provider ID.
+  private var bridgeTokenContinuations: [String: CheckedContinuation<String?, Error>] = [:]
+  private var bridgeTokenGeneration = 0
+  private var bridgeProviders = Set<String>()
   /// Parked client-user-token requests, keyed by the in-flight requestId.
   /// `connectUser`'s closure registers a continuation here
   /// and awaits it; the Dart `provideClientUserToken` reply resumes it.
@@ -26,7 +60,9 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   /// native SDK calls the closure initially (on connect) and again on every
   /// refresh (e.g. when `refreshEntitlements()` mints a new JWT) — each
   /// invocation gets a fresh requestId so concurrent refreshes can't race.
-  private var clientUserTokenContinuations: [String: CheckedContinuation<String, Never>] = [:]
+  private var clientUserTokenContinuations: [
+    String: (session: SSOSessionChanges, continuation: CheckedContinuation<String, Never>)
+  ] = [:]
   private var clientUserTokenRequestCounter: Int = 0
   /// Invalidates connections awaiting profile pictures when a later session call arrives.
   private var connectionGeneration = 0
@@ -34,54 +70,22 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   /// observationId (one per getClientObjectRelatedPostFlow subscription).
   private var clientObjectPostCancellables: [String: AnyCancellable] = [:]
   private var communityDataCancellables: [String: AnyCancellable] = [:]
-  static var shared: OctopusSDKFlutterPlugin?
-  static var sharedOctopus: OctopusSDK? { shared?.octopus }
 
-  /// Resumes every still-parked token continuation — client-user-token (#236)
-  /// and bridge-token (#388) alike — so deallocating the plugin can never leave
-  /// a native `await` hanging forever (a leaked continuation is a hard hang, not
-  /// an error).
-  ///
-  /// Every other resume path removes its entry from the map first, and all of
-  /// them are main-queue-confined. This one is not: `deinit` runs on whichever
-  /// thread released the last strong reference. It is still race-free, and the
-  /// reason is the *strong bind*, not merely that weak references read `nil`
-  /// here: a successful `guard let s = weakSelf` is itself a +1 retain held for
-  /// the whole block, and the tryRetain-versus-deallocating transition is a
-  /// single atomic step. So the two cases are mutually exclusive by
-  /// construction — either the bind succeeds, and `deinit` cannot begin until
-  /// that block returns, or it fails, and the block returns without touching
-  /// the map. There is no window where both are true. `requestBridgeToken`'s
-  /// park site takes the same shape (`DispatchQueue.main.async { [weak self] in
-  /// guard let self`), so the argument covers the bridge map unchanged. The
-  /// paths that run on implicit strong `self` instead (both replies and the
-  /// `disconnectUser` drain, all reached from `handle(_:result:)`) are excluded
-  /// for the same reason: the registrar retains the method-call delegate for
-  /// their duration.
-  ///
-  /// Reachability: `shared` and the registrar both hold this object, so in a
-  /// single-engine app `deinit` never runs — which is what #236 meant by "not
-  /// reachable from a live engine". It does run when a second `register`
-  /// overwrites `shared` and the previous engine is torn down (add-to-app
-  /// multi-engine, engine restart), and that is the case this drain covers.
-  ///
-  /// The values handed back are each map's existing convention: the empty token
-  /// the client-user-token timeout and disconnect paths already use (iOS
-  /// forwards it to the backend exchange rather than refusing locally, see
-  /// `connectUserWire`), and `nil` for a bridge token, which is what both of
-  /// that map's own resume sites — the `provideBridgeToken` reply with no
-  /// signature, and the defensive overwrite in `requestBridgeToken` — hand back
-  /// to mean "no signature available".
+  /// A pending token request must settle if the engine is torn down. All
+  /// other accesses run on the main queue with a strong reference for the
+  /// duration of the access, so they cannot race deinitialization.
   deinit {
     let parkedClientUserTokens = clientUserTokenContinuations
     clientUserTokenContinuations.removeAll()
-    for continuation in parkedClientUserTokens.values {
-      continuation.resume(returning: "")
+    for request in parkedClientUserTokens.values {
+      request.continuation.resume(returning: "")
     }
-    let parkedBridgeTokens = bridgeTokenContinuations
-    bridgeTokenContinuations.removeAll()
-    for continuation in parkedBridgeTokens.values {
-      continuation.resume(returning: nil)
+    cancelBridgeTokenRequests()
+  }
+
+  fileprivate func retireClientTokens(in session: SSOSessionChanges) {
+    for (id, request) in clientUserTokenContinuations where request.session === session {
+      clientUserTokenContinuations.removeValue(forKey: id)?.continuation.resume(returning: "")
     }
   }
 
@@ -92,13 +96,12 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     instance.eventChannel = eventChannel
     registrar.addMethodCallDelegate(instance, channel: channel)
     eventChannel.setStreamHandler(instance)
-    shared = instance
-
-    // Set up event emitter
-    OctopusEventEmitter.shared = instance.eventEmitter
 
     // Register embedded platform view factory
-    registrar.register(OctopusViewFactory(messenger: registrar.messenger()), withId: "octopus_sdk_flutter/native_view")
+    let factory = OctopusViewFactory(messenger: registrar.messenger(), eventEmitter: instance.eventEmitter) {
+      [weak instance] in instance?.octopus
+    }
+    registrar.register(factory, withId: "octopus_sdk_flutter/native_view")
   }
 
   /// Builds an `OctopusSDK.Configuration` from the optional `apiServer`
@@ -285,6 +288,7 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         result(FlutterError(code: "SWITCH_COMMUNITY_ERROR", message: error.localizedDescription, details: nil))
       }
     case "reset":
+      cancelBridgeTokenRequests()
       connectionGeneration += 1
       // iOS has no native reset(); disconnect the user (best-effort match for
       // Android, which also clears local cache). No-op if uninitialized. The
@@ -292,12 +296,12 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       octopus?.disconnectUser()
       result(nil)
     case "stop":
+      cancelBridgeTokenRequests()
       connectionGeneration += 1
       // iOS has no native stop(); release the instance and tear down observers
       // so the SDK returns to an uninitialized state. No-op if already stopped.
       octopus?.disconnectUser()
       octopus = nil
-      OctopusSDKFlutterPlugin.shared?.octopus = nil
       cancellables.removeAll()
       clientObjectPostCancellables.values.forEach { $0.cancel() }
       clientObjectPostCancellables.removeAll()
@@ -335,62 +339,52 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       // `await` picks the typed-throws overload; the non-throwing twin
       // would swallow the refusal.
       let generation = connectionGeneration
-      Task {
+      let session = SSOSessionChanges.forSDK(octopus)
+      let loginGeneration = session.logoutGeneration
+      Task { @MainActor in
         let pictureData = await Self.resolveProfilePictureData(picture)
-        // A later connection or disconnect may finish while the picture downloads.
-        // Reject this stale request so it cannot restore or replace that session.
-        guard await MainActor.run(body: { weakSelf?.connectionGeneration }) == generation else {
-          result(["type": "failure", "kind": "statusError", "code": -1, "description": "connectUser superseded by a later connectUser or disconnectUser call before the profile picture finished downloading"])
-          return
-        }
-        let profile = ClientUser.Profile(nickname: nickname, bio: bio, picture: pictureData)
-        let clientUser = ClientUser(userId: userId, profile: profile)
-        do {
-          try await octopus.connectUser(clientUser) { @Sendable in
-            // Each invocation gets a fresh requestId so concurrent refreshes
-            // can't race (the SDK may invoke this closure multiple times across
-            // the connection's lifetime — initial connect, every refresh).
-            return await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
-              DispatchQueue.main.async {
-                guard let s = weakSelf else {
-                  continuation.resume(returning: "")
-                  return
-                }
-                s.clientUserTokenRequestCounter += 1
-                let requestId = "clientUserToken_\(s.clientUserTokenRequestCounter)"
-                s.clientUserTokenContinuations[requestId] = continuation
-                s.sendEvent(
-                  "clientUserTokenRequest",
-                  data: ["providerId": providerId, "requestId": requestId]
-                )
-                // Bound the round-trip: a Dart side that never replies would
-                // otherwise leave this continuation parked forever, and with
-                // it the caller's Future. Every path that resumes a
-                // continuation already in the map removes it first, on the main
-                // queue. The three main-queue paths (the disconnect drain with
-                // `removeAll()`, the reply and this timeout with
-                // `removeValue(forKey:)`) are serialized against each other, and
-                // the `deinit` drain is excluded from them by the strong bind in
-                // `guard let s = weakSelf` — so it is never resumed twice. The
-                // only other resume is the `weakSelf`-nil early return above,
-                // which never inserted one. A plugin
-                // deallocated while a request is parked used to drop the
-                // continuation; `deinit` now drains the map, so no path leaves
-                // one unresumed. The empty token handed back on timeout is not a
-                // local refusal on this platform — iOS forwards it to the
-                // backend exchange, see `connectUserWire`.
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.clientUserTokenTimeout) {
-                  guard let s = weakSelf,
-                        let timedOut = s.clientUserTokenContinuations.removeValue(forKey: requestId)
-                  else { return }
-                  timedOut.resume(returning: "")
+        session.enqueue {
+          // A later connection or disconnect may finish while the picture downloads.
+          // Reject this stale request so it cannot restore or replace that session.
+          guard weakSelf?.connectionGeneration == generation, session.logoutGeneration == loginGeneration else {
+            result(["type": "failure", "kind": "statusError", "code": -1, "description": "connectUser superseded by a later connectUser or disconnectUser call before the profile picture finished downloading"])
+            return
+          }
+          let profile = ClientUser.Profile(nickname: nickname, bio: bio, picture: pictureData)
+          let clientUser = ClientUser(userId: userId, profile: profile)
+          do {
+            try await octopus.connectUser(clientUser) { @Sendable in
+              // Each invocation gets a fresh requestId so concurrent refreshes
+              // can't race (the SDK may invoke this closure multiple times across
+              // the connection's lifetime — initial connect, every refresh).
+              return await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
+                DispatchQueue.main.async {
+                  guard let s = weakSelf, session.logoutGeneration == loginGeneration else {
+                    continuation.resume(returning: "")
+                    return
+                  }
+                  s.clientUserTokenRequestCounter += 1
+                  let requestId = "clientUserToken_\(s.clientUserTokenRequestCounter)"
+                  session.registerTokenOwner(s)
+                  s.clientUserTokenContinuations[requestId] = (session, continuation)
+                  s.sendEvent(
+                    "clientUserTokenRequest",
+                    data: ["providerId": providerId, "requestId": requestId]
+                  )
+                  // Logout, timeout and a Dart reply all remove the entry on Main.
+                  DispatchQueue.main.asyncAfter(deadline: .now() + Self.clientUserTokenTimeout) {
+                    guard let s = weakSelf,
+                          let timedOut = s.clientUserTokenContinuations.removeValue(forKey: requestId)
+                    else { return }
+                    timedOut.continuation.resume(returning: "")
+                  }
                 }
               }
             }
+            result(["type": "success"])
+          } catch {
+            result(Self.connectUserWire(from: error))
           }
-          result(["type": "success"])
-        } catch {
-          result(Self.connectUserWire(from: error))
         }
       }
     case "provideClientUserToken":
@@ -405,32 +399,32 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       }
       let token = args["token"] as? String ?? ""
       let parked = clientUserTokenContinuations.removeValue(forKey: requestId)
-      parked?.resume(returning: token)
+      parked?.continuation.resume(returning: token)
       result(nil)
     case "disconnectUser":
+      cancelBridgeTokenRequests()
       connectionGeneration += 1
       guard let octopus else {
         result(FlutterError(code: "NOT_INITIALIZED", message: "Call initialize() first", details: nil))
         return
       }
-      // Drain any parked client-user-token continuations before disconnecting.
-      // The native SDK drops its ref to the persistent tokenProvider closure
-      // on disconnect WITHOUT invoking it, so a continuation parked in
-      // `clientUserTokenContinuations` (a refresh in-flight when the host
-      // calls disconnect) would otherwise leak and produce an
-      // "un-resumed CheckedContinuation" Swift runtime warning. Resume each
-      // with `""` (the empty-token convention) and clear the map.
-      // Android's `try { await } finally { remove }` self-heals via the
-      // SDK's own coroutine cancellation; iOS has no such hook.
-      let parked = clientUserTokenContinuations
-      clientUserTokenContinuations.removeAll()
-      for (_, continuation) in parked {
-        continuation.resume(returning: "")
+      let session = SSOSessionChanges.forSDK(octopus)
+      session.retireTokens()
+      session.enqueue {
+        do {
+          try await octopus.disconnectUser()
+          result(nil)
+        } catch {
+          result(FlutterError(code: "DISCONNECT_ERROR", message: "Could not disconnect the user", details: nil))
+        }
       }
-      octopus.disconnectUser()
-      result(nil)
     case "showCreatePostScreen":
-      OctopusCreatePostPresenter.present(args: call.arguments as? [String: Any], result: result)
+      let args = call.arguments as? [String: Any]
+      let providerId = args?["bridgeTokenRequestId"] as? String
+      OctopusCreatePostPresenter.present(owner: self, args: args) { [weak self] response in
+        if let providerId { self?.bridgeProviders.remove(providerId) }
+        result(response)
+      }
     case "updateNotSeenNotificationsCount":
       guard let octopus else {
         result(FlutterError(code: "NOT_INITIALIZED", message: "Call initialize() first", details: nil))
@@ -580,18 +574,16 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       // iOS requires a tokenProvider block. When the Dart caller did not supply
       // one, pass a block that always returns nil (no signature) — matching
       // Android's optional tokenProvider semantics. When supplied, reuse the
-      // shared native→Dart round-trip (`requestBridgeToken`) also used by the
+      // native→Dart round-trip also used by the
       // create-post editor's bridge-share signer.
       let tokenProvider: @Sendable (String) async throws -> String?
       if hasTokenProvider {
-        tokenProvider = { [weak self] fingerprint in
-          guard let self else { return nil }
-          return await self.requestBridgeToken(requestId: requestId, fingerprint: fingerprint)
-        }
+        tokenProvider = makeBridgeSigner(providerId: requestId)
       } else {
         tokenProvider = { _ in nil }
       }
-      Task {
+      Task { @MainActor in
+        defer { bridgeProviders.remove(requestId) }
         do {
           let post = try await octopus.fetchOrCreateClientObjectRelatedPost(
             content: clientPost, tokenProvider: tokenProvider)
@@ -1585,27 +1577,35 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   /// instance and clears the observers before reinitializing, then re-attaches
   /// them.
   private func setup(apiKey: String, connectionMode: ConnectionMode, configuration: OctopusSDK.Configuration) throws {
-    // Invalidate every connect still awaiting its profile-picture download
-    // before the instance they captured is discarded below: without this bump
-    // such a connect passes the generation check and calls `connectUser` on the
-    // replaced `OctopusSDK`, reporting success to Dart while the live instance
-    // stays anonymous (#378). Same reason `reset`, `stop` and `disconnectUser`
-    // bump it.
-    connectionGeneration += 1
-    // Always reset previous instance to avoid stale state.
-    if let existing = octopus {
-      existing.disconnectUser()
-    }
-    cancellables.removeAll()
-
-    octopus = try OctopusSDK(
+    let replacement = try OctopusSDK(
       apiKey: apiKey,
       connectionMode: connectionMode,
       configuration: configuration
     )
+    connectionGeneration += 1
+    if let existing = octopus {
+      cancelBridgeTokenRequests()
+      existing.disconnectUser()
+      sendEvent("isInitialisedChanged", data: ["isInitialised": false])
+    }
+    cancellables.removeAll()
+    octopus = replacement
+    // Forward the SDK-level group-access-denied callback to Dart via the event
+    // channel; the Dart consumer opts in via setGroupAccessDeniedCallback.
+    replacement.set(groupAccessDeniedCallback: { [weak self] groupId in
+      self?.sendEvent("groupAccessDenied", data: ["groupId": groupId])
+    })
+    // Forward the bridge "view object" button tap to Dart; the Dart consumer
+    // opts in via setNavigateToClientObjectCallback. iOS exposes this as a
+    // global callback (Android wires it per embedded view).
+    replacement.set(displayClientObjectCallback: { [weak self] objectId in
+      self?.sendEvent("navigateToClientObject", data: ["objectId": objectId])
+    })
+    observeCurrentSession()
+  }
 
-    guard let octopus else { throw NSError(domain: "octopus", code: -20) }
-    OctopusSDKFlutterPlugin.shared?.octopus = octopus
+  private func observeCurrentSession() {
+    emitIsInitialised()
     startObservingNotSeenNotificationsCount()
     startObservingHasAccessToCommunity()
     startObservingCommunityAccessDeniedReason()
@@ -1613,18 +1613,6 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     startObservingGroups()
     startObservingConnectionState()
     startObservingEvents()
-    // Forward the SDK-level group-access-denied callback to Dart via the event
-    // channel; the Dart consumer opts in via setGroupAccessDeniedCallback.
-    octopus.set(groupAccessDeniedCallback: { [weak self] groupId in
-      self?.sendEvent("groupAccessDenied", data: ["groupId": groupId])
-    })
-    // Forward the bridge "view object" button tap to Dart; the Dart consumer
-    // opts in via setNavigateToClientObjectCallback. iOS exposes this as a
-    // global callback (Android wires it per embedded view).
-    octopus.set(displayClientObjectCallback: { [weak self] objectId in
-      self?.sendEvent("navigateToClientObject", data: ["objectId": objectId])
-    })
-    emitIsInitialised()
   }
 
   /// Creates the SDK in SSO mode. Shared by `initialize` (and the
@@ -1658,17 +1646,19 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     // connected user along with the cached data, so a connect still awaiting
     // its picture download must not reconnect it onto the new community (#378).
     connectionGeneration += 1
-    Task {
+    Task { @MainActor in
       do {
         try await octopus.switchCommunity(
           apiKey: apiKey,
           connectionMode: connectionMode,
           configuration: configuration
         )
-        // The native switchCommunity reuses the same instance and re-registers
-        // its publishers, so the existing observers stay attached; just refresh
-        // the init-state snapshot.
-        emitIsInitialised()
+        if self.octopus === octopus {
+          cancelBridgeTokenRequests()
+          cancellables.removeAll()
+          sendEvent("isInitialisedChanged", data: ["isInitialised": false])
+          observeCurrentSession()
+        }
         result(nil)
       } catch {
         result(FlutterError(code: "SWITCH_COMMUNITY_ERROR", message: error.localizedDescription, details: nil))
@@ -2006,34 +1996,45 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
 
   // MARK: - Bridge token round-trip
 
-  /// Runs the native→Dart bridge-token round-trip for [requestId]: parks a
-  /// continuation, emits a `bridgeTokenRequest` event carrying the
-  /// [fingerprint], and awaits the matching `provideBridgeToken` reply (the
-  /// host returns `nil` when no signature is available). Returns the signed
-  /// token, or `nil`.
-  ///
-  /// Shared by `fetchOrCreateClientObjectRelatedPost` and the create-post
-  /// editor's bridge-share signer (`OctopusCreatePostPresenter`), mirroring
-  /// Android's process-shared `requestBridgeToken`. The continuations map is
-  /// keyed by [requestId] and the Dart side mints a globally-unique id per
-  /// invocation, so the two call sites never collide.
-  func requestBridgeToken(requestId: String, fingerprint: String) async -> String? {
-    return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-      DispatchQueue.main.async { [weak self] in
-        guard let self else {
-          continuation.resume(returning: nil)
-          return
+  // Called on the main queue by the editor and fetch-or-create method handlers.
+  // Capture the generation now, since the SDK can invoke the signer after logout.
+  func makeBridgeSigner(
+    providerId: String, timeout: TimeInterval = 60
+  ) -> @Sendable (String) async throws -> String? {
+    bridgeProviders.insert(providerId)
+    let generation = bridgeTokenGeneration
+    return { [weak self] fingerprint in
+      try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.bridgeTokenGeneration == generation else {
+            continuation.resume(throwing: CancellationError())
+            return
+          }
+          let replyId = UUID().uuidString
+          self.bridgeTokenContinuations[replyId] = continuation
+          self.sendEvent("bridgeTokenRequest", data: [
+            "requestId": providerId, "replyId": replyId, "fingerprint": fingerprint,
+          ])
+          DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            // Match the Android deadline and its unsigned fallback.
+            self?.bridgeTokenContinuations.removeValue(forKey: replyId)?.resume(returning: nil)
+          }
         }
-        // Defensive: if a stale continuation is still parked for this id (the
-        // SDK re-invoked the block within one call), resume it with nil before
-        // overwriting so it can never leak or hang. A plugin deallocated while
-        // a request is parked is covered by the `deinit` drain (#388); nothing
-        // bounds a Dart side that never replies at all, unlike the sibling
-        // client-user-token map — see #388's open timeout question.
-        self.bridgeTokenContinuations[requestId]?.resume(returning: nil)
-        self.bridgeTokenContinuations[requestId] = continuation
-        self.sendEvent("bridgeTokenRequest", data: ["requestId": requestId, "fingerprint": fingerprint])
       }
+    }
+  }
+
+  private func cancelBridgeTokenRequests() {
+    bridgeTokenGeneration += 1
+    let retired = Array(bridgeProviders)
+    bridgeProviders.removeAll()
+    if !retired.isEmpty {
+      sendEvent("bridgeSigningSessionEnded", data: ["providerIds": retired])
+    }
+    let pending = bridgeTokenContinuations
+    bridgeTokenContinuations.removeAll()
+    for continuation in pending.values {
+      continuation.resume(throwing: CancellationError())
     }
   }
 
@@ -2131,18 +2132,19 @@ public class OctopusSDKFlutterPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   }
 
   /// Maps the iOS `ClientPostError` onto the shared OctopusResult failure wire.
-  /// No-network routes through the connection branch; server/other/validation
-  /// errors flow through `invalidArguments`. iOS does not expose the typed
+  /// Network and server failures route through the connection branch.
+  /// iOS does not expose the typed
   /// validation kind publicly (`ValidationError`'s fields are internal), so
   /// each validation error surfaces as a generic `other` carrying its
   /// description — Android produces the fine-grained typed errors.
-  private static func encodeClientPostError(_ e: ClientPostError) -> [String: Any] {
+  static func encodeClientPostError(_ e: ClientPostError) -> [String: Any] {
     switch e {
     case .noNetwork:
       return ["type": "failure", "kind": "noNetwork"]
     case .serverError:
-      return ["type": "failure", "kind": "invalidArguments",
-              "errors": [["type": "other", "message": "Server error"]]]
+      return ["type": "failure", "kind": "statusError", "code": -1, "description": "Server error"]
+    case .other(let underlying) where underlying is CancellationError:
+      return ["type": "failure", "kind": "statusError", "code": -1, "description": "Bridge signing session ended"]
     case .other(let underlying):
       return ["type": "failure", "kind": "invalidArguments",
               "errors": [["type": "other", "message": underlying.map { "\($0)" } ?? "Client post error"]]]

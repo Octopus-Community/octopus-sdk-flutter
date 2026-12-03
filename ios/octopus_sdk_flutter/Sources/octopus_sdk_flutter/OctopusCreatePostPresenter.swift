@@ -13,7 +13,7 @@ final class DismissReportingHostingController<Content: View>: UIHostingControlle
 
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
-    if (isBeingDismissed || isMovingFromParent || parent == nil), !reported {
+    if (isBeingDismissed || presentingViewController == nil), !reported {
       reported = true
       onDismiss?()
     }
@@ -26,8 +26,8 @@ final class DismissReportingHostingController<Content: View>: UIHostingControlle
 /// inline back chevron. Mirrors the Swift sample's `.sheet` integration.
 enum OctopusCreatePostPresenter {
 
-  static func present(args: [String: Any]?, result: @escaping FlutterResult) {
-    guard let octopus = OctopusSDKFlutterPlugin.sharedOctopus else {
+  static func present(owner: OctopusSDKFlutterPlugin, args: [String: Any]?, result: @escaping FlutterResult) {
+    guard let octopus = owner.octopus else {
       result(FlutterError(code: "NOT_INITIALIZED",
                           message: "Call initialize() first", details: nil))
       return
@@ -46,7 +46,7 @@ enum OctopusCreatePostPresenter {
       }
     }
 
-    let info = buildCreatePostInfo(from: args)
+    let info = buildCreatePostInfo(from: args, owner: owner)
     let (theme, themeMode) = buildTheme(from: args)
 
     let screen = OctopusHomeScreen(octopus: octopus, initialScreen: .createPost(info))
@@ -66,14 +66,37 @@ enum OctopusCreatePostPresenter {
     }
 
     let controller = DismissReportingHostingController(rootView: root)
-    controller.modalPresentationStyle = .fullScreen
+    presentEditor(controller, from: presenter, result: result)
+  }
+
+  static func presentEditor<Content: View>(
+    _ controller: DismissReportingHostingController<Content>,
+    from presenter: UIViewController,
+    result: @escaping FlutterResult
+  ) {
+    let refused = FlutterError(code: "NO_PRESENTER", message: "The post editor could not be presented", details: nil)
+    guard presenter.viewIfLoaded?.window != nil, !presenter.isBeingDismissed,
+          presenter.presentedViewController == nil else {
+      result(refused)
+      return
+    }
     var completed = false
-    controller.onDismiss = {
+    func finish(_ error: FlutterError?) {
       guard !completed else { return }
       completed = true
-      result(nil)
+      result(error)
     }
+    controller.modalPresentationStyle = .fullScreen
+    controller.onDismiss = { finish(nil) }
     presenter.present(controller, animated: true)
+    // UIKit can decline present() without invoking either a completion or a
+    // dismissal callback. Successful presentations establish the relationship
+    // when the transition starts, before its animation completes.
+    DispatchQueue.main.async {
+      if controller.presentingViewController == nil {
+        finish(refused)
+      }
+    }
   }
 
   // MARK: - Helpers
@@ -97,8 +120,8 @@ enum OctopusCreatePostPresenter {
   /// also the only case that can carry a prefilled image — the sole content a
   /// pictures-off community requires a signature for — so an empty editor
   /// legitimately has nothing to sign.
-  static func buildCreatePostInfo(from args: [String: Any]?) -> OctopusInitialScreen.CreatePostScreenInfo {
-    let sign = buildBridgeShareSign(from: args)
+  static func buildCreatePostInfo(from args: [String: Any]?, owner: OctopusSDKFlutterPlugin) -> OctopusInitialScreen.CreatePostScreenInfo {
+    let sign = buildBridgeShareSign(from: args, owner: owner)
     guard let map = args?["prefilledPost"] as? [String: Any] else {
       return .init(prefilledPost: nil)
     }
@@ -157,26 +180,20 @@ enum OctopusCreatePostPresenter {
   /// requestId (mirrors Android's `bridgeShareTokenProviderFromIntent`).
   ///
   /// When there is no token — the Dart provider replied `null` (it threw, too:
-  /// the Dart side replies `null` then) or the plugin is gone — the closure
+  /// the Dart side replies `null` then) or its reply timed out — the closure
   /// returns `nil` rather than throwing, so the post is sent unsigned and the
   /// server decides: a community that allows member pictures publishes it with
   /// its images, one that forbids them refuses it and the editor shows an error.
   /// That is what Android's `bridgeShareTokenProvider` does with a `null`. A
   /// throw would stop the publication whatever the community setting.
   private static func buildBridgeShareSign(
-    from args: [String: Any]?
+    from args: [String: Any]?, owner: OctopusSDKFlutterPlugin
   ) -> (@Sendable (_ bridgeFingerprint: String) async throws -> String?)? {
     guard let args,
           (args["hasBridgeShareTokenProvider"] as? Bool) == true,
           let requestId = args["bridgeTokenRequestId"] as? String
     else { return nil }
-    // Capture the plugin weakly (the app-lifetime singleton owns the round-trip
-    // continuations). The closure is assigned to a @Sendable type, so a weak
-    // capture-list binding — immutable, captured by value — is the safe form.
-    return { [weak plugin = OctopusSDKFlutterPlugin.shared] fingerprint in
-      guard let plugin else { return nil }
-      return await plugin.requestBridgeToken(requestId: requestId, fingerprint: fingerprint)
-    }
+    return owner.makeBridgeSigner(providerId: requestId)
   }
 
   private static func buildTheme(from dict: [String: Any]?) -> (OctopusTheme?, String?) {

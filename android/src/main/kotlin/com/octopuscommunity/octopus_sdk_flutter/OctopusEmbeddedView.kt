@@ -18,9 +18,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.UriHandler
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -41,7 +43,10 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import androidx.savedstate.compose.LocalSavedStateRegistryOwner
+import com.octopuscommunity.sdk.InternalOctopusApi
+import com.octopuscommunity.sdk.OctopusLifecycle
 import com.octopuscommunity.sdk.OctopusSDK
+import com.octopuscommunity.sdk.SDKNotInitializedException
 import com.octopuscommunity.sdk.domain.model.ProfileField
 import com.octopuscommunity.sdk.ui.components.NavigationIconType
 import com.octopuscommunity.sdk.ui.components.UrlOpeningStrategy
@@ -57,6 +62,7 @@ private const val DEFAULT_ON_PRIMARY = 0xFFFFFFFFL
 internal fun embeddedViewLifecycleState(visible: Boolean, parent: Lifecycle.State): Lifecycle.State =
     if (visible || parent < Lifecycle.State.STARTED) parent else Lifecycle.State.CREATED
 
+@OptIn(InternalOctopusApi::class)
 class OctopusEmbeddedView(
     private val context: Context,
     private val showBackButton: Boolean = false,
@@ -90,13 +96,18 @@ class OctopusEmbeddedView(
     private val bottomSafeAreaInsetDp: Int = 0,
     private val showNavBar: Boolean = true,
     private val initialScreen: InitialScreenSpec = InitialScreenSpec.MainFeed,
-    private val navBarLeadingAction: NavigationIconType? = null
+    private val navBarLeadingAction: NavigationIconType? = null,
+    private val hasModifyUserHandler: Boolean = false
 ) : PlatformView, LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner,
     HasDefaultViewModelProviderFactory {
 
-    class Factory(private val messenger: BinaryMessenger) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+    class Factory @JvmOverloads constructor(
+        private val messenger: BinaryMessenger,
+        private val emit: (String, Map<String, Any?>?) -> Unit = OctopusSDKFlutterPlugin.Companion::sendEvent
+    ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
         override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
             val view = createView(context, args)
+            view.emitViewEvent = emit
             view.attachVisibilityChannel(messenger, viewId)
             return view
         }
@@ -122,20 +133,7 @@ class OctopusEmbeddedView(
                 // NavigationStack choice to make. The Dart layer emits the key
                 // for both platforms; Android simply ignores it (no-op).
                 //
-                // `hasModifyUserHandler` is the second such iOS-only key, and is
-                // likewise NOT read here. iOS needs it because the native SDK
-                // hides the activity screen's "Edit my profile" item when its
-                // separate edit callback is nil; Android drives both edit paths
-                // from one native parameter, which the bridge wires
-                // unconditionally. Do NOT "fix" that by gating it on this key:
-                // the native Android SDK requires the callback in SSO mode with
-                // app-managed profile fields, so gating it on the host handler
-                // alone would break those integrations. The divergence (the item
-                // shows on Android for a host with no `onModifyUser`) is recorded
-                // in the CHANGELOG.
-                //
-                // `fontSizeNavBarItem` is the third iOS-only key, and is
-                // likewise NOT read here. The native iOS theme has a dedicated
+                // `fontSizeNavBarItem` is also iOS-only. The native iOS theme has a dedicated
                 // `OctopusTheme.Fonts.navBarItem` slot; the native Android
                 // `OctopusTypography` has no counterpart (title1/title2/body1/
                 // body2/caption1/caption2 only), so there is nothing to map it
@@ -185,6 +183,7 @@ class OctopusEmbeddedView(
                     onModifyUserCallbackId = args["onModifyUserCallbackId"] as? String,
                     interceptUrls = args["interceptUrls"] as? Boolean ?: false,
                     interceptProfileTaps = args["interceptProfileTaps"] as? Boolean ?: false,
+                    hasModifyUserHandler = args["hasModifyUserHandler"] == true,
                     deepLink = deepLink,
                     bottomSafeAreaInsetDp = (args["bottomSafeAreaInset"] as? Number)?.toInt() ?: 0,
                     showNavBar = args["showNavBar"] as? Boolean ?: true,
@@ -211,11 +210,13 @@ class OctopusEmbeddedView(
     }
     private lateinit var composeView: ComposeView
     private var viewId: Int? = null
+    private var emitViewEvent: (String, Map<String, Any?>?) -> Unit = OctopusSDKFlutterPlugin.Companion::sendEvent
 
     private val lifecycleRegistry = lifecycle as LifecycleRegistry
     private var visible = false
     private var parentLifecycle: Lifecycle? = null
     private var visibilityChannel: MethodChannel? = null
+    private var urlOpener: UriHandler? = null
     private var disposed = false
 
     private fun updateLifecycle() {
@@ -233,6 +234,9 @@ class OctopusEmbeddedView(
                     visible = call.arguments as Boolean
                     updateLifecycle()
                     result.success(null)
+                } else if (call.method == "openUrl" && call.arguments is String) {
+                    urlOpener?.openUri(call.arguments as String)
+                    result.success(null)
                 } else {
                     result.notImplemented()
                 }
@@ -242,8 +246,17 @@ class OctopusEmbeddedView(
 
     internal fun sendViewEvent(name: String, data: Map<String, Any?>? = null) {
         if (disposed) return
-        OctopusSDKFlutterPlugin.sendEvent(name, (data ?: emptyMap()) + mapOf("viewId" to viewId))
+        emitViewEvent(name, (data ?: emptyMap()) + mapOf("viewId" to viewId))
     }
+
+    // SSO with app-managed fields requires this callback even when Flutter has no handler.
+    internal fun profileEditHandler(appManagedFields: Set<ProfileField>): ((ProfileField?) -> Unit)? =
+        if (hasModifyUserHandler || appManagedFields.isNotEmpty()) {
+            { field ->
+                Log.d("OctopusEmbeddedView", "onNavigateToProfileEdit called - sending event")
+                sendViewEvent("editUser", mapOf("fieldToEdit" to field?.name))
+            }
+        } else null
 
     // NavHost and every native BackHandler use this lifecycle. CREATED disables
     // their callbacks while preserving the remembered navigation stack.
@@ -286,38 +299,10 @@ class OctopusEmbeddedView(
 
                 setContent {
                     EmbeddedContent {
-                        // The SDK is initialised from Dart only (`OctopusSDK.initialize()`),
-                        // never at Application startup, so this PlatformView can be mounted
-                        // on an uninitialised SDK in two routine ways: a host that builds the
-                        // widget before `await OctopusSDK.initialize(...)` resolves, and
-                        // Android restoring the host activity in a fresh process (low-memory
-                        // kill, "Don't keep activities") before the Flutter engine has re-run
-                        // the host's initialisation. Composing then reached
-                        // `OctopusSDK.getKoinApp` and brought the process down with
-                        // `UninitializedPropertyAccessException`.
-                        //
-                        // Native SDK 1.13.4 closed most of that: `OctopusHomeScreen` and every
-                        // screen from `octopusComposables` wrap themselves in the native
-                        // `OctopusContent`, which carries the same guard. `OctopusHomeContent`
-                        // — the `showNavBar = false` branch below — does not: it resolves
-                        // `koinViewModel<OctopusHomeViewModel>()` directly, since the SDK
-                        // expects a host embedding it to supply the `OctopusContent` wrapper
-                        // itself. Gating here covers that branch and keeps the whole embedded
-                        // view's behaviour one thing rather than a function of which native
-                        // composable each option happens to mount.
-                        //
-                        // The gate is `isInitialised` rather than a `lateinit` check on
-                        // `koinApp`: `initialize()` assigns the container before announcing the
-                        // SDK as initialised, while `stop()` announces the stop before closing
-                        // a container that stays assigned — so a `lateinit` check would also
-                        // pass on a stopped SDK and hand composition a closed Koin scope.
-                        //
-                        // Collected as state rather than read once, so the view fills in on its
-                        // own as soon as `initialize()` completes, with no further recomposition
-                        // trigger and no host-side remount needed. Same shape as the guard
-                        // the native Android SDK carries in its own `OctopusContent`.
-                        val isInitialised by OctopusSDK.isInitialisedFlow.collectAsState()
-                        if (!isInitialised) {
+                        // A mounted view can outlive its community. Observe the native graph
+                        // identity so a rapid stop/reinitialize also refreshes its edit policy.
+                        val container by OctopusLifecycle.container.collectAsState()
+                        if (container == null) {
                             LaunchedEffect(Unit) {
                                 Log.w(
                                     "OctopusEmbeddedView",
@@ -333,6 +318,15 @@ class OctopusEmbeddedView(
                             Box(modifier = Modifier.fillMaxSize())
                             return@EmbeddedContent
                         }
+                        val appManagedFields = remember(container) {
+                            try {
+                                OctopusSDK.connectionRepository.appManagedFields
+                            } catch (_: SDKNotInitializedException) {
+                                // The graph retired before this frame. Its replacement
+                                // will recompose the view with its own managed fields.
+                                null
+                            }
+                        } ?: return@EmbeddedContent
                         OctopusHomeScreen(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -392,22 +386,7 @@ class OctopusEmbeddedView(
                                 )
                                 sendViewEvent("loginRequired")
                             },
-                            onNavigateToProfileEdit = { profileField: ProfileField? ->
-                                Log.d(
-                                    "OctopusEmbeddedView",
-                                    "onNavigateToProfileEdit called - sending event"
-                                )
-                                val fieldToEdit = when (profileField) {
-                                    ProfileField.NICKNAME -> "NICKNAME"
-                                    ProfileField.PICTURE -> "PICTURE"
-                                    ProfileField.BIO -> "BIO"
-                                    null -> null
-                                }
-                                sendViewEvent(
-                                    "editUser",
-                                    mapOf("fieldToEdit" to fieldToEdit)
-                                )
-                            },
+                            onNavigateToProfileEdit = profileEditHandler(appManagedFields),
                             onBack = {
                                 Log.d(
                                     "OctopusEmbeddedView",
@@ -415,6 +394,7 @@ class OctopusEmbeddedView(
                                 )
                                 sendViewEvent("backRequested")
                             },
+                            onUrlHandlerChanged = if (interceptUrls) { opener -> urlOpener = opener } else null,
                             onNavigateToUrl = if (interceptUrls) { url ->
                                 Log.d(
                                     "OctopusEmbeddedView",

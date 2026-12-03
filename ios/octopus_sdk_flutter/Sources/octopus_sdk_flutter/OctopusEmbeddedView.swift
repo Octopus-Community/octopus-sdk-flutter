@@ -270,7 +270,13 @@ private extension String {
 
 final class OctopusViewFactory: NSObject, FlutterPlatformViewFactory {
   private let messenger: FlutterBinaryMessenger
-  init(messenger: FlutterBinaryMessenger) {
+  private let eventEmitter: OctopusEventEmitter
+
+  private let currentSDK: () -> OctopusSDK?
+
+  init(messenger: FlutterBinaryMessenger, eventEmitter: OctopusEventEmitter, currentSDK: @escaping () -> OctopusSDK?) {
+    self.currentSDK = currentSDK
+    self.eventEmitter = eventEmitter
     self.messenger = messenger
     super.init()
   }
@@ -280,23 +286,54 @@ final class OctopusViewFactory: NSObject, FlutterPlatformViewFactory {
   }
 
   func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
-    return OctopusPlatformView(frame: frame, viewId: viewId, args: args)
+    let view = OctopusPlatformView(frame: frame, viewId: viewId, args: args, eventEmitter: eventEmitter, currentSDK: currentSDK)
+    view.bindUrlChannel(FlutterMethodChannel(
+      name: "octopus_sdk_flutter/native_view/\(viewId)", binaryMessenger: messenger
+    ))
+    return view
   }
 }
 
 final class OctopusPlatformView: NSObject, FlutterPlatformView {
   private let container: SafeHostingContainerView
+  private var urlChannel: FlutterMethodChannel?
 
-  init(frame: CGRect, viewId: Int64, args: Any?) {
-    self.container = SafeHostingContainerView(args: args)
+  init(frame: CGRect, viewId: Int64, args: Any?, eventEmitter: OctopusEventEmitter, currentSDK: @escaping () -> OctopusSDK? = { nil }) {
+    self.container = SafeHostingContainerView(viewId: viewId, args: args, eventEmitter: eventEmitter, currentSDK: currentSDK)
     self.container.frame = frame
     super.init()
+  }
+
+  func bindUrlChannel(_ channel: FlutterMethodChannel) {
+    urlChannel = channel
+    channel.setMethodCallHandler { [weak container] call, result in
+      guard call.method == "openUrl", let raw = call.arguments as? String,
+            let url = URL(string: raw) else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      if container?.window != nil { UIApplication.shared.open(url) }
+      result(nil)
+    }
+  }
+
+  // Flutter may detach and reattach the UIView while retaining this platform
+  // view (for example under another route). Disposal ends its ownership.
+  deinit {
+    DispatchQueue.main.async { [container, urlChannel] in
+      urlChannel?.setMethodCallHandler(nil)
+      container.unmount()
+    }
   }
 
   func view() -> UIView { container }
 }
 
-private final class SafeHostingContainerView: UIView {
+final class SafeHostingContainerView: UIView {
+  private static let sdkViews = NSHashTable<SafeHostingContainerView>.weakObjects()
+  private weak var embeddedSDK: OctopusSDK?
+  private let viewId: Int64
+  private let interceptUrls: Bool
 
   private var hostingController: UIHostingController<AnyView>?
   private let args: Any?
@@ -352,7 +389,15 @@ private final class SafeHostingContainerView: UIView {
 
   private let bottomInsetStore = BottomInsetStore()
 
-  init(args: Any?) {
+  private let eventEmitter: OctopusEventEmitter
+
+  private let currentSDK: () -> OctopusSDK?
+
+  init(viewId: Int64, args: Any?, eventEmitter: OctopusEventEmitter, currentSDK: @escaping () -> OctopusSDK? = { nil }) {
+    self.currentSDK = currentSDK
+    self.eventEmitter = eventEmitter
+    self.viewId = viewId
+    self.interceptUrls = (args as? [String: Any])?["interceptUrls"] as? Bool ?? false
     self.args = args
     super.init(frame: .zero)
   }
@@ -425,17 +470,43 @@ private final class SafeHostingContainerView: UIView {
     bottomInsetStore.value = normalized
   }
 
+  // SDK 1.16 supplies only the URL, including for keyboard and VoiceOver
+  // activation. A mounted sibling's tap history or focus can belong to a
+  // different link. Intercept only when the originating view is unambiguous.
+  static func urlTarget(in views: [SafeHostingContainerView]) -> SafeHostingContainerView? {
+    let mounted = views.filter { $0.window != nil }
+    guard mounted.count == 1, let view = mounted.first, view.interceptUrls else { return nil }
+    return view
+  }
+
+  func requestBack() {
+    eventEmitter.sendEvent("backRequested", data: ["viewId": viewId])
+  }
+
+  func requestURL(_ url: URL) {
+    eventEmitter.sendEvent("navigateToUrl", data: ["viewId": viewId, "url": url.absoluteString])
+  }
+
   private func initializeSwiftUIView() {
-    guard let octopus = OctopusSDKFlutterPlugin.sharedOctopus else {
+    guard let octopus = currentSDK() else {
       addErrorLabel()
       return
     }
+
+    embeddedSDK = octopus
+    Self.sdkViews.add(self)
+    octopus.set(onNavigateToURLCallback: { [weak octopus] url in
+      guard let octopus else { return .handledByOctopus }
+      let views = Self.sdkViews.allObjects.filter { $0.embeddedSDK === octopus }
+      guard let target = Self.urlTarget(in: views) else { return .handledByOctopus }
+      target.requestURL(url)
+      return .handledByApp
+    })
 
     var theme: OctopusTheme? = nil
     var navBarTitle: String? = nil
     var navBarPrimaryColor = false
     var themeMode: String? = nil
-    var interceptUrls = false
     var interceptProfileTaps = false
     var hasModifyUserHandler = false
     var notificationUserInfo: [AnyHashable: Any]? = nil
@@ -510,8 +581,8 @@ private final class SafeHostingContainerView: UIView {
       // owns dismissal). We route the tap back to Dart as `backRequested`, the
       // same event the Android back arrow emits, which `OctopusHomeScreen` maps
       // to its `onBack` callback. Emitted only when the host set a value.
-      let leadingActionOnTap: () -> Void = {
-        OctopusEventEmitter.shared?.sendEvent("backRequested")
+      let leadingActionOnTap: () -> Void = { [weak self] in
+        self?.requestBack()
       }
       switch dict["navBarLeadingAction"] as? String {
       case "close": navBarLeadingAction = .close(onTap: leadingActionOnTap)
@@ -570,7 +641,6 @@ private final class SafeHostingContainerView: UIView {
       // them leaves the iOS theme untouched.
 
       themeMode = dict["themeMode"] as? String
-      interceptUrls = (dict["interceptUrls"] as? Bool) ?? false
       interceptProfileTaps = (dict["interceptProfileTaps"] as? Bool) ?? false
       hasModifyUserHandler = (dict["hasModifyUserHandler"] as? Bool) ?? false
 
@@ -649,17 +719,6 @@ private final class SafeHostingContainerView: UIView {
       }
     }
 
-    // Set URL interception callback on the SDK instance
-    if interceptUrls {
-      octopus.set(onNavigateToURLCallback: { url in
-        print("iOS: onNavigateToURLCallback called - sending event")
-        OctopusEventEmitter.shared?.sendEvent("navigateToUrl", data: ["url": url.absoluteString])
-        return .handledByApp
-      })
-    } else {
-      octopus.set(onNavigateToURLCallback: nil)
-    }
-
     // Unified Profile activation switch. The native SDK treats a non-nil
     // callback as "the host handles every profile tap" and stops showing its own
     // profile screens, so it is set ONLY when the Dart host opted in — and
@@ -671,8 +730,8 @@ private final class SafeHostingContainerView: UIView {
     // Dart-facing contract is mount-time on both platforms, which is why the
     // flag rides in the view's creation params rather than a method call.
     if interceptProfileTaps {
-      octopus.set(onNavigateToProfileCallback: { clientUserId in
-        OctopusEventEmitter.shared?.sendEvent(
+      octopus.set(onNavigateToProfileCallback: { [eventEmitter] clientUserId in
+        eventEmitter.sendEvent(
           "navigateToProfile",
           data: ["clientUserId": clientUserId]
         )
@@ -686,12 +745,10 @@ private final class SafeHostingContainerView: UIView {
       //
       // Honour that nil-checkability instead of defeating it: wire it only when
       // the host actually has a handler, otherwise the item would render and its
-      // tap would land in a null Dart callback. (Android wires its equivalent
-      // unconditionally — one native parameter serves both edit paths there — so
-      // an Android host without `onModifyUser` can still see a dead-end item.)
+      // tap would land in a null Dart callback.
       if hasModifyUserHandler {
-        octopus.set(onNavigateToProfileEditCallback: { fieldToEdit in
-          OctopusEventEmitter.shared?.emitEditUser(
+        octopus.set(onNavigateToProfileEditCallback: { [eventEmitter] fieldToEdit in
+          eventEmitter.emitEditUser(
             fieldToEdit: OctopusSDKFlutterPlugin.profileFieldWireValue(fieldToEdit)
           )
         })
@@ -745,14 +802,10 @@ private final class SafeHostingContainerView: UIView {
       bottomInsetStore.value = 10
     }
 
-    // Hoisted out of the view builders below so they capture nothing: referencing
-    // the method inside them would capture `self`, and those closures are retained
-    // by the hosting controller that this view itself owns. The callback only
-    // forwards to a singleton, so there is no instance state to reach — same
-    // pattern as `leadingActionOnTap` above.
-    let onNavigateToLogin: () -> Void = {
+    // Capture the engine emitter without retaining the container.
+    let onNavigateToLogin: () -> Void = { [eventEmitter] in
       print("iOS: triggerOnNavigateToLoginCallback called")
-      OctopusEventEmitter.shared?.emitNavigateToLogin()
+      eventEmitter.emitNavigateToLogin()
     }
 
     // Which native view to mount. Both branches mount `OctopusHomeScreen`;
@@ -787,27 +840,18 @@ private final class SafeHostingContainerView: UIView {
       ))
     }
 
-    let colorScheme: ColorScheme? =
-      themeMode == "dark" ? .dark : themeMode == "light" ? .light : nil
-    let root: AnyView
-    if let theme {
-      root = AnyView(content.environment(\.octopusTheme, theme)
-        .preferredColorScheme(colorScheme))
-    } else {
-      root = AnyView(content.preferredColorScheme(colorScheme))
-    }
-    let controller = UIHostingController(rootView: root)
-    let parentViewController = self.findViewController()
+    let root = theme.map { AnyView(content.environment(\.octopusTheme, $0)) } ?? content
+    mount(UIHostingController(rootView: root), themeMode: themeMode)
+  }
+
+  func mount(_ controller: UIHostingController<AnyView>, themeMode: String?) {
+    let parentViewController = findViewController()
     parentViewController?.addChild(controller)
     controller.view.backgroundColor = .clear
-
-    // Force the interface style based on themeMode
-    if let themeMode = themeMode {
-      switch themeMode {
-      case "light": window?.overrideUserInterfaceStyle = .light
-      case "dark":  window?.overrideUserInterfaceStyle = .dark
-      default:      window?.overrideUserInterfaceStyle = .unspecified
-      }
+    switch themeMode {
+    case "light": controller.overrideUserInterfaceStyle = .light
+    case "dark":  controller.overrideUserInterfaceStyle = .dark
+    default:      controller.overrideUserInterfaceStyle = .unspecified
     }
 
     addSubview(controller.view)
@@ -822,6 +866,15 @@ private final class SafeHostingContainerView: UIView {
     controller.didMove(toParent: parentViewController)
 
     hostingController = controller
+  }
+
+  func unmount() {
+    Self.sdkViews.remove(self)
+    guard let controller = hostingController else { return }
+    controller.willMove(toParent: nil)
+    controller.view.removeFromSuperview()
+    controller.removeFromParent()
+    hostingController = nil
   }
 
   private func addErrorLabel() {

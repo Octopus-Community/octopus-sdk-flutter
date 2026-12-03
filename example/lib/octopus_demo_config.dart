@@ -95,6 +95,16 @@ bool get hasInjectedUserToken => octopusUserToken.isNotEmpty;
 /// from the backend because the host-side `tokenProvider` cannot sign.
 bool get hasInjectedSsoSecret => octopusSsoClientUserTokenSecret.isNotEmpty;
 
+/// Pre-signed builds can only reuse the entitlements fixed at build time.
+bool get usesPreSignedDemoTokens => octopusDemoUserTokens.isNotEmpty;
+
+/// Token source used by the Connection scenario and Debug info.
+String get demoUserTokenSource {
+  if (usesPreSignedDemoTokens) return 'Pre-signed build';
+  if (hasInjectedSsoSecret) return 'Local signing';
+  return hasInjectedUserToken ? 'Injected user token' : 'None';
+}
+
 /// The server the bundled native SDK talks to, declared at build time.
 ///
 /// Optional non-production API host, injected via

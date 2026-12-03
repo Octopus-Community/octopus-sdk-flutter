@@ -327,6 +327,27 @@ void main() {
     }
   });
 
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    navigationTest('$platform locale override keeps the mounted view', (
+      tester,
+    ) async {
+      // Both native SDKs redraw on a locale override; a remount would stop
+      // the Octopus session and start a new one at the same second.
+      final app = _App();
+      await pumpShell(tester, state: app, platform: platform);
+      await selectTab(tester, SampleTab.community);
+      final view = tester.element(find.byType(OctopusHomeScreen));
+      final count = creations.length;
+      for (final tag in ['fr', 'en', 'de', '']) {
+        await app.setLocaleTag(tag);
+        await tester.pumpAndSettle();
+        expect(app.localeTag, tag);
+        expect(tester.element(find.byType(OctopusHomeScreen)), same(view));
+      }
+      expect(creations.length, count);
+    }, platform: platform);
+  }
+
   navigationTest(
     'tab switches preserve view and only a retap resets the feed',
     (tester) async {

@@ -6,21 +6,6 @@ import 'package:octopus_sdk_flutter_example/auth/client_user_token_signer.dart';
 
 void main() {
   group('ClientUserTokenSigner', () {
-    test(
-      'signClientUserToken returns empty string when no SSO secret injected',
-      () {
-        final token = ClientUserTokenSigner.signClientUserToken(
-          userId: 'test-user',
-          entitlements: const {'customer:premium'},
-        );
-        // String.fromEnvironment defaults to empty in test runners → signer
-        // short-circuits → mirrors the keyless build, where the empty token
-        // makes the connection fail (locally on Android, at the backend token
-        // exchange on iOS — see the signer's dartdoc).
-        expect(token, isEmpty);
-      },
-    );
-
     test('signWith produces the expected JWT bytes (golden)', () {
       const secret = 'demo-test-secret';
       const userId = 'flutter-sample-user';

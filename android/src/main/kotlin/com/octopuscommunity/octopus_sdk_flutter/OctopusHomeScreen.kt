@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,6 +16,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.NavHost
@@ -27,6 +30,7 @@ import com.octopuscommunity.sdk.domain.model.ProfileField
 import com.octopuscommunity.sdk.ui.OctopusDestination
 import com.octopuscommunity.sdk.ui.OctopusTheme
 import com.octopuscommunity.sdk.ui.OctopusTransitionsDefaults
+import com.octopuscommunity.sdk.ui.components.OctopusNavigationHandler
 import com.octopuscommunity.sdk.ui.components.NavigationIconType
 import com.octopuscommunity.sdk.ui.components.UrlOpeningStrategy
 import com.octopuscommunity.sdk.ui.home.OctopusHomeContent as NativeOctopusHomeContent
@@ -61,7 +65,7 @@ fun OctopusHomeScreen(
     modifier: Modifier = Modifier,
     showBackButton: Boolean = false,
     onNavigateToLogin: () -> Unit,
-    onNavigateToProfileEdit: (ProfileField?) -> Unit,
+    onNavigateToProfileEdit: ((ProfileField?) -> Unit)?,
     themeMode: String? = null,
     primaryMain: Color? = null,
     primaryLowContrast: Color? = null,
@@ -139,7 +143,8 @@ fun OctopusHomeScreen(
      * `OctopusHomeContent` branch renders no top app bar, so it has no effect
      * there.
      */
-    leadingNavigationIcon: NavigationIconType? = null
+    leadingNavigationIcon: NavigationIconType? = null,
+    onUrlHandlerChanged: ((UriHandler?) -> Unit)? = null,
 ) {
     OctopusFlutterTheme(
         themeMode = themeMode,
@@ -163,6 +168,17 @@ fun OctopusHomeScreen(
         fontFamilyNavBarTitle = fontFamilyNavBarTitle,
         fontSizeNavBarTitle = fontSizeNavBarTitle,
     ) {
+        // Capture the SDK's default themed Custom Tabs opener. The Flutter
+        // decision arrives after the native synchronous callback has returned.
+        if (onUrlHandlerChanged != null) {
+            OctopusNavigationHandler {
+                val opener = LocalUriHandler.current
+                DisposableEffect(opener, onUrlHandlerChanged) {
+                    onUrlHandlerChanged(opener)
+                    onDispose { onUrlHandlerChanged(null) }
+                }
+            }
+        }
         val navController = rememberNavController()
         val defaultBottom = OctopusHomeDefaults.contentPadding()
         val contentPadding = if (bottomSafeAreaInsetDp > 0) {

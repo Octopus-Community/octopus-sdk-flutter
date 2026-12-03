@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'octopus_initial_screen.dart';
@@ -114,6 +113,9 @@ class OctopusHomeContent extends StatefulWidget {
   /// open it in the default browser.
   ///
   /// When not set, all URLs are handled by the SDK (default behavior).
+  /// On iOS, the native SDK reports the URL without the originating view. While
+  /// multiple community views are attached to a window, links open in the
+  /// native browser, even if another screen covers one of those views.
   final UrlOpeningStrategy Function(String)? onNavigateToUrl;
 
   /// Push notification whose deep-link target the native view should open.
@@ -166,8 +168,7 @@ class _OctopusHomeContentState extends State<OctopusHomeContent> {
     _eventSubscription = OctopusSDK.eventStream.listen(
       (event) {
         // Untagged native editor intents retain their global host routing.
-        if (defaultTargetPlatform == TargetPlatform.android &&
-            event.containsKey('viewId') &&
+        if (event.containsKey('viewId') &&
             (_viewId == null || event['viewId'] != _viewId)) {
           return;
         }
@@ -179,7 +180,13 @@ class _OctopusHomeContentState extends State<OctopusHomeContent> {
         } else if (event['event'] == 'navigateToUrl') {
           final url = event['url'] as String?;
           if (url != null) {
-            widget.onNavigateToUrl?.call(url);
+            unawaited(
+              OctopusViewEventScope.handleUrl(
+                url,
+                event['viewId'] as int?,
+                widget.onNavigateToUrl,
+              ),
+            );
           }
         } else if (event['event'] == 'navigateToProfile') {
           final clientUserId = event['clientUserId'];

@@ -16,6 +16,7 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.savedstate.compose.LocalSavedStateRegistryOwner
 import androidx.savedstate.findViewTreeSavedStateRegistryOwner
+import com.octopuscommunity.sdk.domain.model.ProfileField
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import kotlinx.coroutines.awaitCancellation
@@ -29,6 +30,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -127,6 +130,37 @@ class EmbeddedViewOwnershipTest {
             assertEquals(42, model.state.get<Int>("value"))
         } finally {
             embedded.dispose()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun profileEditHandlerFollowsTheViewOptInAndTheActiveCommunityFields() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val factory = OctopusEmbeddedView.Factory(mock(BinaryMessenger::class.java))
+        val args = mapOf("interceptProfileTaps" to true)
+        val default = factory.create(controller.get(), 7, args) as OctopusEmbeddedView
+        val optedIn = factory.create(controller.get(), 8, args + ("hasModifyUserHandler" to true)) as OctopusEmbeddedView
+        val events = mutableListOf<Any?>()
+        val sink = object : EventChannel.EventSink {
+            override fun success(event: Any?) { events.add(event) }
+            override fun error(code: String, message: String?, details: Any?) = Unit
+            override fun endOfStream() = Unit
+        }
+        OctopusEventEmitter.setEventSink(sink)
+        try {
+            assertNull(default.profileEditHandler(emptySet()))
+            assertNotNull(optedIn.profileEditHandler(emptySet())).invoke(null)
+            assertNotNull(default.profileEditHandler(setOf(ProfileField.PICTURE))).invoke(ProfileField.PICTURE)
+            assertEquals(listOf<Any?>(
+                mapOf("event" to "editUser", "viewId" to 8, "fieldToEdit" to null),
+                mapOf("event" to "editUser", "viewId" to 7, "fieldToEdit" to "PICTURE"),
+            ), events)
+            assertNull(default.profileEditHandler(emptySet()))
+        } finally {
+            default.dispose()
+            optedIn.dispose()
+            OctopusEventEmitter.clearEventSink(sink)
             controller.pause().stop().destroy()
         }
     }

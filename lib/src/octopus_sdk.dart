@@ -75,11 +75,8 @@ export 'url_opening_strategy.dart';
 
 // Event stream controller for native events
 StreamController<Map<String, dynamic>>? _eventStreamController;
-EventChannel? _eventChannel;
-StreamSubscription?
-// ignore: unused_element
-_eventSubscription; // Stored to prevent GC and allow future cancellation
-bool _isEventChannelInitialized = false;
+const _eventChannel = EventChannel('octopus_sdk_flutter/events');
+StreamSubscription<dynamic>? _eventSubscription;
 
 // Cached last values so late subscribers don't miss the initial emission.
 // The native side emits these during initialize(), but the Dart consumer
@@ -133,13 +130,7 @@ final Map<String, Future<String?> Function(String fingerprint)>
 _bridgeTokenProviders = <String, Future<String?> Function(String)>{};
 int _bridgeTokenRequestCounter = 0;
 
-// The in-flight requestId of the create-post editor's bridge-share token
-// provider, if any. Unlike [fetchOrCreateClientObjectRelatedPost] (call-scoped,
-// removed in a `finally`), the editor's provider must outlive the launch call —
-// it is consulted later, at publish time. The native editor holds a single
-// bridge-share provider (last-write-wins, cleared when the editor closes), so
-// opening a new editor supersedes the previous one; we drop the stale Dart
-// entry then to keep [_bridgeTokenProviders] bounded.
+// The editor signer outlives the Android launch call and expires on dismissal.
 String? _createPostBridgeTokenRequestId;
 
 // Persistent client-user tokenProviders, keyed by a stable providerId per
@@ -200,22 +191,51 @@ const int _maxRetainedClientUserTokenProviders = 8;
 int _clientObjectObservationCounter = 0;
 int _communityDataObservationCounter = 0;
 
+class _SessionStartup {
+  _SessionStartup(this.request);
+
+  final int request;
+  final finished = Completer<void>();
+  final snapshots = <String, Map<String, dynamic>>{};
+}
+
 class OctopusSDK {
-  // Clear before initialize so its initial native events
-  // populate the cache, and after stop so its final events cannot repopulate it.
+  static bool _stopped = false;
+  static int _lifecycleRequest = 0;
+  static int _lastSuccessfulLifecycleRequest = 0;
+  static _SessionStartup? _lastStartup;
+  static _SessionStartup? _activeStartup;
+
+  static const _emptySessionSnapshots = <String, Map<String, dynamic>>{
+    'profileChanged': {'profile': null},
+    'connectionStateChanged': {'connected': false},
+    'groupsChanged': {'groups': []},
+    'hasAccessToCommunityChanged': {'hasAccess': false},
+    'notSeenNotificationsCountChanged': {'count': 0},
+  };
+
+  static const _stoppedSnapshots = <String, Map<String, dynamic>>{
+    ..._emptySessionSnapshots,
+    'communityAccessDeniedReasonChanged': {'reason': null},
+    'isInitialisedChanged': {'isInitialised': false},
+  };
+
   static void _clearSessionReplayCaches() {
     _hasReceivedCommunityAccessDeniedReason = false;
     _lastCommunityAccessDeniedReason = null;
+    _hasReceivedProfile = false;
+    _lastProfile = null;
+    _lastConnectionState = null;
+    _lastGroups = null;
+    _lastHasAccessToCommunity = null;
+    _lastNotSeenNotificationsCount = null;
   }
 
   static void _initializeEventChannel() {
-    if (_isEventChannelInitialized) return;
-    _isEventChannelInitialized = true;
-
-    _eventChannel = const EventChannel('octopus_sdk_flutter/events');
-    _eventStreamController = StreamController<Map<String, dynamic>>.broadcast();
-
-    _eventSubscription = _eventChannel!.receiveBroadcastStream().listen(
+    _eventStreamController ??=
+        StreamController<Map<String, dynamic>>.broadcast();
+    if (_eventSubscription != null) return;
+    _eventSubscription = _eventChannel.receiveBroadcastStream().listen(
       (event) => handleNativeEvent(Map<String, dynamic>.from(event as Map)),
       onError: (error) {
         debugPrint('OctopusSDK: EventChannel error: $error');
@@ -229,6 +249,66 @@ class OctopusSDK {
   /// to [eventStream]. Exposed for testing.
   @visibleForTesting
   static void handleNativeEvent(Map<String, dynamic> map) {
+    final event = map['event'];
+    if (event is String && _stoppedSnapshots.containsKey(event)) {
+      final snapshots = _activeStartup?.snapshots;
+      final retired =
+          event == 'isInitialisedChanged' && map['isInitialised'] == false;
+      if (event == 'isInitialisedChanged' &&
+          (retired ||
+              snapshots?['isInitialisedChanged']?['isInitialised'] != true)) {
+        // The first readiness announcement starts the replacement snapshot set.
+        snapshots?.clear();
+      }
+      // After an observed retirement, buffered values from the previous
+      // collector can still arrive before the replacement announces readiness.
+      if (event != 'isInitialisedChanged' &&
+          snapshots?['isInitialisedChanged']?['isInitialised'] == false) {
+        return;
+      }
+      snapshots?[event] = map;
+      if (_stopped) {
+        // A native host can restart the SDK without a Flutter method call.
+        // Ignore retired snapshots until the host announces readiness.
+        if (_activeStartup != null ||
+            event != 'isInitialisedChanged' ||
+            map['isInitialised'] != true) {
+          return;
+        }
+        _stopped = false;
+      }
+      if (retired && _lastIsInitialised) {
+        _stopped = true;
+        _publishStoppedSnapshots();
+        return;
+      }
+    }
+    _dispatchEvent(map);
+  }
+
+  static void _dispatchEvent(Map<String, dynamic> map) {
+    _cacheSessionSnapshot(map);
+    switch (map['event']) {
+      case 'groupAccessDenied':
+        _groupAccessDeniedCallback?.call(map['groupId'] as String);
+      case 'navigateToClientObject':
+        _navigateToClientObjectCallback?.call(map['objectId'] as String);
+      case 'bridgeSigningSessionEnded':
+        for (final id in (map['providerIds'] as List? ?? const [])) {
+          _bridgeTokenProviders.remove(id);
+          _releaseEditorSigner(id);
+        }
+      case 'createPostEditorClosed':
+        _releaseEditorSigner(map['requestId']);
+      case 'bridgeTokenRequest':
+        unawaited(_handleBridgeTokenRequest(map));
+      case 'clientUserTokenRequest':
+        _handleClientUserTokenRequest(map);
+    }
+    _eventStreamController?.add(map);
+  }
+
+  static void _cacheSessionSnapshot(Map<String, dynamic> map) {
     switch (map['event']) {
       case 'notSeenNotificationsCountChanged':
         _lastNotSeenNotificationsCount = map['count'] as int?;
@@ -248,16 +328,7 @@ class OctopusSDK {
         _lastConnectionState = _decodeConnectionState(map);
       case 'isInitialisedChanged':
         _lastIsInitialised = map['isInitialised'] as bool;
-      case 'groupAccessDenied':
-        _groupAccessDeniedCallback?.call(map['groupId'] as String);
-      case 'navigateToClientObject':
-        _navigateToClientObjectCallback?.call(map['objectId'] as String);
-      case 'bridgeTokenRequest':
-        _handleBridgeTokenRequest(map);
-      case 'clientUserTokenRequest':
-        _handleClientUserTokenRequest(map);
     }
-    _eventStreamController?.add(map);
   }
 
   /// Handles a native `bridgeTokenRequest`: looks up the registered Dart token
@@ -266,29 +337,29 @@ class OctopusSDK {
   /// explicit null-reply contract the native side waits on (a MethodChannel
   /// can't tell "no reply" from a `null` reply). A missing provider or a
   /// throwing provider both reply `null`.
-  static void _handleBridgeTokenRequest(Map<String, dynamic> map) {
+  static Future<void> _handleBridgeTokenRequest(
+    Map<String, dynamic> map,
+  ) async {
     final requestId = map['requestId'];
     if (requestId is! String) return;
     final fingerprint = map['fingerprint'] is String
         ? map['fingerprint'] as String
         : '';
-    final provider = _bridgeTokenProviders[requestId];
-    unawaited(() async {
-      String? token;
-      if (provider != null) {
-        try {
-          token = await provider(fingerprint);
-        } catch (e) {
-          debugPrint('OctopusSDK: bridge tokenProvider threw: $e');
-          token = null;
-        }
-      }
-      try {
-        await OctopusSDKPlatform.instance.provideBridgeToken(requestId, token);
-      } catch (e) {
-        debugPrint('OctopusSDK: provideBridgeToken failed: $e');
-      }
-    }());
+    // Both platforms can invoke one editor signer more than once. Reply to the individual
+    // invocation so a late answer cannot complete a subsequent signature.
+    final replyId = map['replyId'] as String? ?? requestId;
+    String? token;
+    try {
+      token = await _bridgeTokenProviders[requestId]?.call(fingerprint);
+      if (!_bridgeTokenProviders.containsKey(requestId)) token = null;
+    } catch (_) {
+      _logSignerFailure('bridge_provider_failed', replyId);
+    }
+    try {
+      await OctopusSDKPlatform.instance.provideBridgeToken(replyId, token);
+    } catch (_) {
+      _logSignerFailure('bridge_reply_failed', replyId);
+    }
   }
 
   /// Handles a native `clientUserTokenRequest`: looks up the persistent Dart
@@ -327,8 +398,8 @@ class OctopusSDK {
       if (provider != null) {
         try {
           token = await provider();
-        } catch (e) {
-          debugPrint('OctopusSDK: clientUser tokenProvider threw: $e');
+        } catch (_) {
+          _logSignerFailure('client_user_provider_failed', requestId);
           token = '';
         } finally {
           _releaseClientUserTokenRequest(providerId);
@@ -339,10 +410,32 @@ class OctopusSDK {
           requestId,
           token,
         );
-      } catch (e) {
-        debugPrint('OctopusSDK: provideClientUserToken failed: $e');
+      } catch (_) {
+        _logSignerFailure('client_user_reply_failed', requestId);
       }
     }());
+  }
+
+  static void _logSignerFailure(String code, String requestId) {
+    // Both ids are generated by the bridge. Provider exceptions can include a
+    // complete signing response, and a custom logger can itself throw.
+    try {
+      debugPrint('OctopusSDK: $code ($requestId)');
+    } catch (_) {
+      // Keep the native reply contract even if logging fails.
+    }
+  }
+
+  static void _releaseEditorSigner(Object? requestId) {
+    if (requestId != null && requestId == _createPostBridgeTokenRequestId) {
+      _bridgeTokenProviders.remove(requestId);
+      _createPostBridgeTokenRequestId = null;
+    }
+  }
+
+  static void _clearBridgeSigners() {
+    _bridgeTokenProviders.clear();
+    _createPostBridgeTokenRequestId = null;
   }
 
   /// Books one in-flight `clientUserTokenRequest` for [providerId] as answered
@@ -481,17 +574,16 @@ class OctopusSDK {
     required String apiKey,
     List<ProfileField>? appManagedFields,
     ApiServer? apiServer,
-  }) async {
-    _clearSessionReplayCaches();
-    _initializeEventChannel();
-    await OctopusSDKPlatform.instance.initialize(
-      apiKey: apiKey,
-      appManagedFields: appManagedFields,
-      apiServer: apiServer,
+  }) {
+    return _startSession(
+      () => OctopusSDKPlatform.instance.initialize(
+        apiKey: apiKey,
+        appManagedFields: appManagedFields,
+        apiServer: apiServer,
+      ),
+      clearReplay: true,
+      errorCode: 'INITIALIZATION_ERROR',
     );
-    // Keep the synchronous [isInitialised] getter accurate immediately after
-    // this awaits, ahead of the native isInitialisedChanged event round-trip.
-    _lastIsInitialised = true;
   }
 
   /// Switches the SDK to a different community in SSO mode.
@@ -515,16 +607,73 @@ class OctopusSDK {
     required String apiKey,
     List<ProfileField>? appManagedFields,
     ApiServer? apiServer,
-  }) async {
-    // iOS retains its observer and only emits a reason when it changes.
-    // Preserve the current snapshot until a native update replaces it.
-    _initializeEventChannel();
-    await OctopusSDKPlatform.instance.switchCommunity(
-      apiKey: apiKey,
-      appManagedFields: appManagedFields,
-      apiServer: apiServer,
+  }) {
+    return _startSession(
+      () => OctopusSDKPlatform.instance.switchCommunity(
+        apiKey: apiKey,
+        appManagedFields: appManagedFields,
+        apiServer: apiServer,
+      ),
+      clearReplay: false,
+      errorCode: 'SWITCH_COMMUNITY_ERROR',
     );
-    _lastIsInitialised = true;
+  }
+
+  static Future<void> _startSession(
+    Future<void> Function() start, {
+    required bool clearReplay,
+    required String errorCode,
+  }) async {
+    final previous = _lastStartup;
+    final startup = _SessionStartup(++_lifecycleRequest);
+    _lastStartup = startup;
+    try {
+      // The native events have no method-call identity. Run one startup at
+      // a time so a queued call cannot claim the running call's snapshots.
+      if (previous != null) await previous.finished.future;
+      if (startup.request <= _lastSuccessfulLifecycleRequest) {
+        throw PlatformException(
+          code: errorCode,
+          message: 'The session startup was superseded by stop',
+        );
+      }
+      _activeStartup = startup;
+      _initializeEventChannel();
+      await start();
+      if (startup.request <= _lastSuccessfulLifecycleRequest) return;
+      _lastSuccessfulLifecycleRequest = startup.request;
+      if (clearReplay) _clearSessionReplayCaches();
+      if (_stopped) {
+        _stopped = false;
+        for (final snapshot in startup.snapshots.values) {
+          _dispatchEvent(snapshot);
+        }
+      } else if (clearReplay) {
+        for (final snapshot in startup.snapshots.values) {
+          _cacheSessionSnapshot(snapshot);
+        }
+      } else {
+        // A confirmed switch must retire the previous member and rights even
+        // when their replacement snapshots are still in transit. The iOS
+        // denial reason publisher can retain its last unchanged value.
+        for (final snapshot in _emptySessionSnapshots.entries) {
+          if (!startup.snapshots.containsKey(snapshot.key)) {
+            _dispatchEvent({'event': snapshot.key, ...snapshot.value});
+          }
+        }
+      }
+      // The method reply can precede readiness on the event channel.
+      if (!_lastIsInitialised) {
+        _dispatchEvent({
+          'event': 'isInitialisedChanged',
+          'isInitialised': true,
+        });
+      }
+    } finally {
+      if (identical(_activeStartup, startup)) _activeStartup = null;
+      if (identical(_lastStartup, startup)) _lastStartup = null;
+      if (!startup.finished.isCompleted) startup.finished.complete();
+    }
   }
 
   /// Disconnects the current user and clears locally cached data without
@@ -538,6 +687,7 @@ class OctopusSDK {
   /// device (community content, cached images). iOS has no public cache-clearing
   /// API, so there it disconnects the user only.
   Future<void> reset() {
+    _clearBridgeSigners();
     // A native reset may be a no-op with no state emission. Preserve replay
     // until the native side publishes a changed value.
     return OctopusSDKPlatform.instance.reset();
@@ -551,9 +701,28 @@ class OctopusSDK {
   /// the Dart event streams (e.g. [events], [isInitialisedFlow]) stay open and
   /// [isInitialisedFlow] emits `false`.
   Future<void> stop() async {
+    final request = ++_lifecycleRequest;
     await OctopusSDKPlatform.instance.stop();
-    _clearSessionReplayCaches();
-    _lastIsInitialised = false;
+    if (request <= _lastSuccessfulLifecycleRequest) return;
+    _lastSuccessfulLifecycleRequest = request;
+    _clearBridgeSigners();
+    _stopped = true;
+    final startup = _activeStartup;
+    if (startup != null && startup.request < request) {
+      _activeStartup = null;
+      if (identical(_lastStartup, startup)) _lastStartup = null;
+      startup.snapshots.clear();
+      startup.finished.complete();
+    }
+    _publishStoppedSnapshots();
+  }
+
+  static void _publishStoppedSnapshots() {
+    for (final snapshot in _stoppedSnapshots.entries) {
+      _dispatchEvent({'event': snapshot.key, ...snapshot.value});
+    }
+    // A stopped SDK has no denial reason to replay into the next session.
+    _hasReceivedCommunityAccessDeniedReason = false;
   }
 
   /// Whether the SDK is currently initialized.
@@ -562,9 +731,8 @@ class OctopusSDK {
   /// before any initialization or after [stop]. [reset] does not change it.
   ///
   /// This is the synchronous complement to [isInitialisedFlow]. It reflects the
-  /// last value observed from the native side (and is updated optimistically by
-  /// the lifecycle methods above so it is accurate immediately after they
-  /// await). For reactive UI, prefer [isInitialisedFlow].
+  /// last value observed from the native side and is updated when the lifecycle
+  /// methods complete successfully. For reactive UI, prefer [isInitialisedFlow].
   static bool get isInitialised {
     _initializeEventChannel();
     return _lastIsInitialised;
@@ -578,7 +746,9 @@ class OctopusSDK {
   /// duplicate values are collapsed.
   static Stream<bool> get isInitialisedFlow {
     _initializeEventChannel();
-    return buildIsInitialisedFlow(eventStream, _lastIsInitialised);
+    return _deferStream(
+      () => buildIsInitialisedFlow(eventStream, _lastIsInitialised),
+    );
   }
 
   // Build on subscription so a stored stream replays the current cache rather
@@ -680,7 +850,9 @@ class OctopusSDK {
   ///   `OctopusHomeScreen(titleCentered:)` composable param, iOS to
   ///   `OctopusMainFeedTitle.Placement.center` on the main feed.
   /// [theme] - Custom theme for the interface
-  /// [interceptUrls] - If true, urls opened inside the community are surfaced through the event stream
+  /// [interceptUrls] - If true, URLs opened inside the community are surfaced
+  ///   through the event stream. See [OctopusHomeScreen.onNavigateToUrl] for
+  ///   the iOS restriction when multiple community views are attached to a window.
   /// [interceptProfileTaps] - If true, taps on **any** profile inside the
   ///   community (another member's or the connected user's own) are surfaced as
   ///   a `navigateToProfile` event carrying the tapped member's `clientUserId`,
@@ -697,13 +869,12 @@ class OctopusSDK {
   ///   Leave it `false` (the default) to keep the SDK's native profile screens —
   ///   existing behaviour, unchanged.
   /// [hasModifyUserHandler] - Whether the host wired a profile-edit handler
-  ///   ([OctopusHomeScreen.onModifyUser]). **iOS-only**, and only meaningful
-  ///   together with [interceptProfileTaps]: the Unified Profile activity screen
-  ///   shows its "Edit my profile" item only when the native
-  ///   `onNavigateToProfileEditCallback` is wired, so passing `false` keeps that
-  ///   item hidden rather than letting it dead-end in a host that has no handler.
-  ///   Android wires its equivalent unconditionally (one native parameter serves
-  ///   both edit paths there), so the flag is ignored on Android.
+  ///   ([OctopusHomeScreen.onModifyUser]). When [interceptProfileTaps] enables
+  ///   Unified Profile, this handler lets the activity screen offer "Edit my
+  ///   profile". Android also requires the edit callback when SSO is configured
+  ///   with app-managed profile fields. Supply [OctopusHomeScreen.onModifyUser]
+  ///   to handle those edit requests. Recreate the native view when changing
+  ///   [hasModifyUserHandler].
   /// [notification] - Push notification whose deep-link target the native view should open
   /// [showNavBar] - If `false`, the native SDK navigation chrome (top app bar)
   ///   is hidden so the host app can render its own title. Mirrors
@@ -909,18 +1080,22 @@ class OctopusSDK {
                 'bottomSafeAreaInset': resolvedBottomInset,
               }
             : creationParams;
-        return defaultTargetPlatform == TargetPlatform.iOS
-            ? UiKitView(
-                viewType: viewType,
-                creationParams: params,
-                creationParamsCodec: const StandardMessageCodec(),
-                gestureRecognizers: gestureRecognizers,
-                hitTestBehavior: PlatformViewHitTestBehavior.opaque,
-              )
-            : defaultTargetPlatform == TargetPlatform.android
-            ? OctopusViewVisibility(
-                isVisible: isVisible,
-                builder: (onCreated) => AndroidView(
+        if (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS) {
+          return const SizedBox.shrink();
+        }
+        return OctopusViewVisibility(
+          isVisible: isVisible,
+          builder: (onCreated) => defaultTargetPlatform == TargetPlatform.iOS
+              ? UiKitView(
+                  viewType: viewType,
+                  creationParams: params,
+                  creationParamsCodec: const StandardMessageCodec(),
+                  gestureRecognizers: gestureRecognizers,
+                  hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+                  onPlatformViewCreated: onCreated,
+                )
+              : AndroidView(
                   viewType: viewType,
                   creationParams: params,
                   creationParamsCodec: const StandardMessageCodec(),
@@ -928,8 +1103,7 @@ class OctopusSDK {
                   hitTestBehavior: PlatformViewHitTestBehavior.opaque,
                   onPlatformViewCreated: onCreated,
                 ),
-              )
-            : const SizedBox.shrink();
+        );
       },
     );
   }
@@ -1177,6 +1351,7 @@ class OctopusSDK {
 
   /// Disconnect the current user from the Octopus SDK
   Future<void> disconnectUser() async {
+    _clearBridgeSigners();
     // Clear any registered persistent client-user tokenProvider so a native
     // refresh after disconnect can't call into a stale closure. The native
     // SDK side detaches its own provider on disconnect; this just keeps
@@ -1196,10 +1371,12 @@ class OctopusSDK {
   /// Listen to this stream to update a badge indicator in your UI.
   static Stream<int> get notSeenNotificationsCount {
     _initializeEventChannel();
-    return buildNotSeenNotificationsCountStream(
-      eventStream,
-      _lastNotSeenNotificationsCount != null,
-      _lastNotSeenNotificationsCount ?? 0,
+    return _deferStream(
+      () => buildNotSeenNotificationsCountStream(
+        eventStream,
+        _lastNotSeenNotificationsCount != null,
+        _lastNotSeenNotificationsCount ?? 0,
+      ),
     );
   }
 
@@ -1233,10 +1410,12 @@ class OctopusSDK {
   /// immediately so that late subscribers don't miss the initial value.
   static Stream<bool> get hasAccessToCommunity {
     _initializeEventChannel();
-    return buildHasAccessToCommunityStream(
-      eventStream,
-      _lastHasAccessToCommunity != null,
-      _lastHasAccessToCommunity ?? false,
+    return _deferStream(
+      () => buildHasAccessToCommunityStream(
+        eventStream,
+        _lastHasAccessToCommunity != null,
+        _lastHasAccessToCommunity ?? false,
+      ),
     );
   }
 
@@ -1315,7 +1494,9 @@ class OctopusSDK {
   /// `OctopusSDK.profile`.
   static Stream<OctopusProfile?> get profile {
     _initializeEventChannel();
-    return buildProfileStream(eventStream, _hasReceivedProfile, _lastProfile);
+    return _deferStream(
+      () => buildProfileStream(eventStream, _hasReceivedProfile, _lastProfile),
+    );
   }
 
   /// Builds the [profile] stream: replays [seed] (only if [hasReceived], since
@@ -1351,7 +1532,7 @@ class OctopusSDK {
   /// list when there are no groups. Mirrors the native `OctopusSDK.groups`.
   static Stream<List<OctopusGroup>> get groups {
     _initializeEventChannel();
-    return buildGroupsStream(eventStream, _lastGroups);
+    return _deferStream(() => buildGroupsStream(eventStream, _lastGroups));
   }
 
   /// Builds the [groups] stream: replays [seed] (the cached list, if any) to the
@@ -1386,7 +1567,9 @@ class OctopusSDK {
   /// (native iOS 1.12.6+ — see [OctopusConnected.isGuest]).
   static Stream<OctopusConnectionState> get connectionState {
     _initializeEventChannel();
-    return buildConnectionStateStream(eventStream, _lastConnectionState);
+    return _deferStream(
+      () => buildConnectionStateStream(eventStream, _lastConnectionState),
+    );
   }
 
   /// Builds the [connectionState] stream: replays [seed] to the subscriber when
@@ -2610,17 +2793,9 @@ class OctopusSDK {
   Future<void> showOctopusCreatePostScreen({
     CreatePostScreenInfo? info,
     OctopusTheme? theme,
-  }) {
+  }) async {
     _initializeEventChannel();
-    // Supersede any previous editor's bridge-share provider: the native editor
-    // holds a single one (last-write-wins) and clears it when it closes, so the
-    // prior Dart entry is stale once a new editor opens. Drop it to keep
-    // [_bridgeTokenProviders] bounded.
-    final previousRequestId = _createPostBridgeTokenRequestId;
-    if (previousRequestId != null) {
-      _bridgeTokenProviders.remove(previousRequestId);
-      _createPostBridgeTokenRequestId = null;
-    }
+    _releaseEditorSigner(_createPostBridgeTokenRequestId);
     String? requestId;
     final provider = info?.bridgeShareTokenProvider;
     if (provider != null) {
@@ -2628,12 +2803,20 @@ class OctopusSDK {
       _bridgeTokenProviders[requestId] = provider;
       _createPostBridgeTokenRequestId = requestId;
     }
-    return OctopusSDKPlatform.instance.showCreatePostScreen(
-      OctopusSDK.createPostScreenArgs(
-        info: info,
-        theme: theme,
-        bridgeTokenRequestId: requestId,
-      ),
-    );
+    try {
+      await OctopusSDKPlatform.instance.showCreatePostScreen(
+        OctopusSDK.createPostScreenArgs(
+          info: info,
+          theme: theme,
+          bridgeTokenRequestId: requestId,
+        ),
+      );
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        _releaseEditorSigner(requestId);
+      }
+    } catch (_) {
+      _releaseEditorSigner(requestId);
+      rethrow;
+    }
   }
 }

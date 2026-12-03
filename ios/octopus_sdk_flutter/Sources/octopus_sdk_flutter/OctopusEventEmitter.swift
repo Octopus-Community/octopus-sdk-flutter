@@ -8,8 +8,6 @@ class OctopusEventEmitter {
     var onLoginRequired: (() -> Void)?
     var onModifyUser: ((String?) -> Void)?
     
-    static var shared: OctopusEventEmitter?
-    
     func setEventSink(_ eventSink: FlutterEventSink?) {
         self.eventSink = eventSink
         print("iOS OctopusEventEmitter: Event sink set: \(eventSink != nil)")

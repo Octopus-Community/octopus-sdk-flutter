@@ -91,10 +91,14 @@ class _CommunitySurfaceState extends State<CommunitySurface> {
       _syncGroupAccess();
       final app = widget.app;
       final theme = app.effectiveOctopusTheme();
+      // The locale override stays out of the key: both native SDKs observe it
+      // and redraw the mounted view in place, whereas a new key would destroy
+      // the PlatformView and split the Octopus session (sessionStopped then
+      // sessionStarted) on every override.
       final identity = ValueKey<String>(
         'community|${app.communitySession}|${app.communityRootEpoch}'
         '|${app.communityNavigation.name}'
-        '|${app.activeThemeLabel}|${app.localeTag}'
+        '|${app.activeThemeLabel}'
         '|${theme?.themeMode?.name}|${app.unifiedProfileWired}'
         '|${app.exposeClientUserIdOverride.name}'
         '|${app.hostProfileEditWired}|${app.onAuthenticationRequiredWired}'

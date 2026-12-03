@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../app_state.dart';
 import '../auth/connect_user_result.dart';
 import '../design.dart';
+import '../octopus_demo_config.dart';
 
 /// The three entitlements the demo communities are configured around. The
 /// value is what the forged JWT carries; the label is what the screen shows.
@@ -269,7 +270,9 @@ class _AccountScreenState extends State<AccountScreen> {
                             ),
                           ),
                           value: _entitlements.contains(value),
-                          onChanged: (on) => _toggle(value, on),
+                          onChanged: usesPreSignedDemoTokens
+                              ? null
+                              : (on) => _toggle(value, on),
                         ),
                       ),
                     const SizedBox(height: SampleSpacing.space2),
@@ -282,6 +285,7 @@ class _AccountScreenState extends State<AccountScreen> {
                             container: true,
                             child: TextField(
                               controller: _customEntitlement,
+                              enabled: !usesPreSignedDemoTokens,
                               autocorrect: false,
                               decoration: const InputDecoration(
                                 labelText: 'Custom entitlement',
@@ -298,7 +302,9 @@ class _AccountScreenState extends State<AccountScreen> {
                           button: true,
                           child: IconButton.filled(
                             tooltip: 'Add entitlement',
-                            onPressed: _addCustomEntitlement,
+                            onPressed: usesPreSignedDemoTokens
+                                ? null
+                                : _addCustomEntitlement,
                             icon: const Icon(Icons.add),
                           ),
                         ),
@@ -323,9 +329,10 @@ class _AccountScreenState extends State<AccountScreen> {
                     ],
                     const SizedBox(height: 6),
                     Text(
-                      'The entitlements the forged JWT will carry. The community '
-                      'backend resolves them — the SDK profile reports what it '
-                      'granted.',
+                      usesPreSignedDemoTokens
+                          ? 'Bundled tokens have fixed entitlements. Use a locally signed build to change them.'
+                          : 'The entitlements the signed JWT will carry. The community '
+                                'backend resolves them — the SDK profile reports what it granted.',
                       style: theme.textTheme.bodySmall,
                     ),
                   ],
@@ -342,12 +349,11 @@ class _AccountScreenState extends State<AccountScreen> {
                   children: [
                     _Action(
                       label: connected ? 'Reconnect' : 'Connect SSO User',
-                      help: connected
-                          ? 'Re-creates the Octopus session with the updated '
-                                'entitlements.'
-                          : 'Forges a local JWT with these values and calls '
-                                'connectUser. No real identity server is '
-                                'contacted.',
+                      help: usesPreSignedDemoTokens
+                          ? 'Connects with the bundled user’s pre-signed token.'
+                          : connected
+                          ? 'Re-creates the Octopus session with the updated entitlements.'
+                          : 'Calls connectUser with the configured token provider.',
                       identifier: 'account-connect-button',
                       onPressed: _busy ? null : _connect,
                     ),

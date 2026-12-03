@@ -5,7 +5,7 @@ profiles — in your Flutter app with one Dart API over the native Android and i
 
 [![pub package](https://img.shields.io/pub/v/octopus_sdk_flutter.svg)](https://pub.dev/packages/octopus_sdk_flutter)
 [![Platforms](https://img.shields.io/badge/platforms-Android%2023%2B%20%7C%20iOS%2014%2B-blue.svg)](#requirements)
-[![Android SDK](https://img.shields.io/badge/Android%20SDK-1.16.0-3DDC84.svg)](https://github.com/Octopus-Community/octopus-sdk-android)
+[![Android SDK](https://img.shields.io/badge/Android%20SDK-1.16.1-3DDC84.svg)](https://github.com/Octopus-Community/octopus-sdk-android)
 [![iOS SDK](https://img.shields.io/badge/iOS%20SDK-1.16.0-147EFB.svg)](https://github.com/Octopus-Community/octopus-sdk-swift)
 [![License](https://img.shields.io/badge/license-Octopus%20Mobile%20SDK-lightgrey.svg)](LICENSE)
 
@@ -27,7 +27,7 @@ profiles — in your Flutter app with one Dart API over the native Android and i
 
 | Package | Flutter | Dart | Android | iOS | Native SDKs (Android · iOS) |
 |---|---|---|---|---|---|
-| 1.16.x | 3.44+ (tested 3.44.5) | 3.12+ | `minSdk` 23, `compileSdk` 36, Kotlin 2.1+, Android Gradle Plugin 8.9.1+ | 14.0+ | 1.16.0 · 1.16.0 |
+| 1.16.x | 3.44+ (tested 3.44.5) | 3.12+ | `minSdk` 23, `compileSdk` 36, Kotlin 2.1+, Android Gradle Plugin 8.9.1+ | 14.0+ | 1.16.1 · 1.16.0 |
 
 On Android the plugin compiles with Kotlin 2.1.10 and a JVM target of 11; use Kotlin 2.1 or
 later and Android Gradle Plugin 8.9.1 or later in your app. This repository's CI builds
@@ -50,7 +50,7 @@ or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  octopus_sdk_flutter: ^1.16.0
+  octopus_sdk_flutter: ^1.16.1
 ```
 
 Two one-time native steps: on Android, `MainActivity` must extend `FlutterFragmentActivity`
@@ -109,6 +109,22 @@ Android builds also need your Firebase `google-services.json`; see
 on [octopuscommunity.com](https://www.octopuscommunity.com) (also on the
 [Getting Started](https://doc.octopuscommunity.com/getting_started/) page); it arrives within
 24 hours.
+
+## Reading this SDK with an AI assistant
+
+The Flutter SDK sources are public, and every file has an absolute URL your coding assistant
+can open, including assistants that only follow links they have already seen (claude.ai,
+ChatGPT):
+
+- [Source index for this SDK](https://doc.octopuscommunity.com/source-index/flutter.md) — entry
+  points first, then one page per directory with a plain-text URL for every source file, pinned
+  to the latest indexed release.
+- [Documentation index](https://doc.octopuscommunity.com/llms.txt) — every guide page as Markdown.
+
+Paste one of these URLs into the conversation to point the assistant at the code. Assistants with a
+shell (Claude Code, Codex, Cursor, Copilot) can also clone this repository or read the package
+sources on your machine: the pub cache, under
+`~/.pub-cache/hosted/pub.dev/octopus_sdk_flutter-<version>/`.
 
 ## Links
 

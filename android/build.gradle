@@ -1,5 +1,5 @@
 group = "com.octopuscommunity.octopus_sdk_flutter"
-version = "1.16.0"
+version = "1.16.1"
 
 buildscript {
     ext.kotlin_version = "2.1.10"
@@ -69,8 +69,8 @@ android {
 
     dependencies {
         // Octopus SDK
-        implementation("com.octopuscommunity:octopus-sdk:1.16.0")
-        implementation("com.octopuscommunity:octopus-sdk-ui:1.16.0")
+        implementation("com.octopuscommunity:octopus-sdk:1.16.1")
+        implementation("com.octopuscommunity:octopus-sdk-ui:1.16.1")
 
         // AndroidX Core
         implementation("androidx.core:core-ktx:1.16.0")

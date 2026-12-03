@@ -2,8 +2,6 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
-import '../octopus_demo_config.dart';
-
 /// Host-side client-user-token signer.
 ///
 /// `OctopusSDK.connectUser(tokenProvider:)` calls a host-supplied closure
@@ -12,43 +10,11 @@ import '../octopus_demo_config.dart';
 /// (e.g. when `refreshEntitlements()` mints a new JWT with the host's
 /// updated entitlement set).
 ///
-/// **Local development only**: this signer reads the secret from a
-/// `--dart-define`. Distributed builds use pre-signed demo user tokens. A production
-/// host should call a trusted backend route that mints the user JWT and
-/// returns it — the secret never belongs in the client binary.
-///
-/// Returns an empty string when [octopusSsoClientUserTokenSecret] is empty
-/// (keyless / public build). The SSO user is then not connected, but that is
-/// not reported identically on both platforms: Android refuses an empty token
-/// locally and reports `ClientUserMissingTokenError`, whereas iOS forwards it
-/// to the backend token exchange, so what comes back depends on that call — a
-/// connection-level failure rather than a typed `ClientUserError`, or no
-/// failure at all when nothing was connected yet, since the native SDK then
-/// falls back to a guest connection and `connectUser` returns
-/// `OctopusSuccess`. See MIGRATING.md for that fallback.
+/// Distributed builds run this signer at build time. Local development
+/// builds can also sign on device. A production host obtains its user JWT
+/// from a trusted backend.
 class ClientUserTokenSigner {
-  /// Signs a user JWT carrying [userId] + [entitlements], or returns an empty
-  /// string if no SSO secret was injected at build time.
-  ///
-  /// Token expiry is 1 h from now (matching iOS `TokenProvider.swift`
-  /// `getClientUserToken`).
-  static String signClientUserToken({
-    required String userId,
-    required Set<String> entitlements,
-  }) {
-    if (!hasInjectedSsoSecret) return '';
-    final exp = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600;
-    return signWith(
-      secret: octopusSsoClientUserTokenSecret,
-      userId: userId,
-      entitlements: entitlements,
-      exp: exp,
-    );
-  }
-
-  /// Deterministic core: produce the HS256 JWT for a given (secret, userId,
-  /// entitlements, exp). Exposed so unit tests exercise the **actual**
-  /// production code path.
+  /// Encodes a user JWT with the supplied claims and expiry.
   ///
   /// iOS parity (`TokenProvider.swift` `getClientUserToken`):
   /// - Header literal `{"alg":"HS256","typ":"JWT"}`.

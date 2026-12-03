@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'octopus_sdk_flutter'
-  s.version          = '1.16.0'
+  s.version          = '1.16.1'
   s.summary          = 'Flutter plugin to integrate Octopus Community SDK on iOS.'
   s.description      = <<-DESC
 This Flutter plugin bridges to the native Octopus Community iOS SDK, enabling
